@@ -9,6 +9,26 @@ config_schema:
     type: boolean
     default: false
     description: Opt in to plaintext admitted DM event collection; records do not expire automatically and replay is disabled pending an authenticated session identity API.
+  owner:
+    type: dict
+    default: {}
+    description: "Owner identity for the DM gate, for example {platform: discord, user_ids: ['123']}. Without it Butler works only in local operator sessions."
+  minimal_tools:
+    type: bool
+    default: true
+    description: Register only Butler's core tools (no LiveKit phone, iMessage or expression tools).
+  sms_command:
+    type: list
+    default: []
+    description: Owner-configured argv that texts the owner (message body on stdin). Empty skips the SMS stage.
+  call_command:
+    type: list
+    default: []
+    description: Owner-configured argv that calls the owner (JSON request on stdin). Empty skips the call stage.
+  composer:
+    type: dict
+    default: {}
+    description: "Claude Code composer for check-ins: claude_bin, triage_model (haiku), writer_model (sonnet), workdir."
 provides_tools:
   - butler_create
   - butler_manage
@@ -20,22 +40,3 @@ provides_hooks:
   - post_gateway_admission
   - pre_llm_call
   - post_llm_call
-requires_env:
-  - name: LIVEKIT_URL
-    required: false
-    description: Optional LiveKit Server URL (wss://... or https://...) for LiveKit SIP phone calling and owner ring escalation.
-  - name: LIVEKIT_API_KEY
-    required: false
-    description: Optional LiveKit API key used to mint short-lived HS256 dispatch/SIP tokens.
-  - name: LIVEKIT_API_SECRET
-    required: false
-    description: Optional LiveKit API secret used to sign short-lived HS256 dispatch/SIP tokens.
-  - name: LIVEKIT_SIP_TRUNK_ID
-    required: false
-    description: Optional LiveKit outbound SIP trunk ID used by butler.voice_worker CreateSIPParticipant.
-  - name: LIVEKIT_CALLER_NUMBER
-    required: false
-    description: Optional outbound caller ID E.164 phone number associated with your LiveKit SIP trunk.
-  - name: OPENAI_API_KEY
-    required: false
-    description: Optional OpenAI API key used only when running the optional `python -m butler.voice_worker start` realtime STT/LLM/TTS voice worker.
