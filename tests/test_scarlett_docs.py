@@ -29,3 +29,10 @@ def test_docs_cover_every_new_setting_host_key_and_admin_command():
         assert command in DOC, command
     for contract in ('"message_id"', '"call_id"', 'sms_reply', 'call_outcome', 'inbox.offset', 'butler_owner_dm_only'):
         assert contract in DOC, contract
+
+
+def test_docs_describe_round_two_rules():
+    assert '| `callKinds` | `["non_negotiable"]` |' in DOC
+    for phrase in ('100 s monotonic budget', 'At-most-once sends', "It wasn't about a check-in", 'last 10',
+                   'Scarlett:', 'BUTLER_DATA_DIR', 'throwaway copy', '1 MiB', 'within 3 hours'):
+        assert phrase in DOC, phrase

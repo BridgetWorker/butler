@@ -79,11 +79,11 @@ Everything below is **owner-only** (admin CLI or dashboard) except where noted. 
 | `quietEnabled`, `quietStart`, `quietEnd` | off | Quiet hours apply to Discord, SMS and calls. |
 | `smsEnabled` | `true` | |
 | `smsAfterMinutes` | `15` (5-240) | No owner engagement since the Discord check-in for this long. |
-| `maxSmsPerDay` | `4` (0-20) | Escalation texts per local day. Acknowledgement texts are not counted. |
+| `maxSmsPerDay` | `4` (0-20) | Escalation texts per local day. Every attempt counts, including one whose outcome is unknown. Acknowledgement texts are not counted. |
 | `callEscalationEnabled` | `true` | |
 | `callAfterMinutes` | `15` (5-240) | After the SMS, or after a failed SMS attempt (after the Discord check-in when SMS is skipped). |
-| `callKinds` | `["non_negotiable","commitment"]` | At least one open item in the episode must have one of these kinds. |
-| `maxCallsPerDay` | `3` (0-10) | |
+| `callKinds` | `["non_negotiable"]` | At least one open item in the episode must have one of these kinds; only those items are listed to the call command. Add `"commitment"` yourself to allow calls for commitments. |
+| `maxCallsPerDay` | `3` (0-10) | Every call attempt counts, including one whose outcome is unknown. |
 | `ownerRingEnabled` | `false` | Must be `true` to allow calls. Existing key. |
 | `ownerPhone` | `""` | E.164, validated by `check_number_allowed`. Existing key. |
 | `maxRingsPerHour`, `minRingGapSeconds` | `3`, `120` | Existing keys, applied to tick calls. |
@@ -92,7 +92,7 @@ The existing `phone_stopped` kill switch blocks tick calls (`python -m butler.ad
 
 ### Environment variables
 
-* `BUTLER_DATA_DIR`: data dir override for the tick and admin CLI (`--data-dir` wins).
+* `BUTLER_DATA_DIR`: data dir override for the tick and admin CLI (`--data-dir` wins). **Set it in the deployed cron wrapper** (or pass `--data-dir`): the template otherwise relies on the Hermes-less fallback path to find the profile's `plugin-data/butler` directory.
 * `BUTLER_PLUGIN_DIR`: used by `scripts/butler_tick_cron.py` to find the installed plugin directory.
 * `BUTLER_ENABLE_VOICE_WORKER=1`: re-enables the (unwanted) voice worker CLI.
 
@@ -108,8 +108,9 @@ Run (idempotent, quick, safe every 2 minutes):
 2. load settings, store, policy and host config
 3. daily reset (the same function the Runner uses; see "Daily non-negotiables")
 4. process new inbox lines, then advance open episodes, then start at most one new episode
-5. print at most one Discord message (check-in plus any pending notes, at most 1800 chars); empty stdout means silent
-6. log decisions to `<data_dir>/tick.log` (no message bodies, phone masked). Exit 0 on handled errors; non-zero only for a real crash.
+5. print at most one Discord message (check-in plus any pending notes, at most 1800 chars); empty stdout means silent. A single note longer than the cap is truncated; a note that fits alone but not beside the check-in waits for the next tick, so the queue never blocks.
+6. **Time budget:** the tick has a 100 s monotonic budget. Once it is spent no new Claude call, SMS or call command starts; remaining inbox lines are left unconsumed (the offset does not advance past them) and episodes wait for the next tick.
+7. log decisions to `<data_dir>/tick.log` (no message bodies, phone masked). Exit 0 on handled errors; non-zero only for a real crash.
 
 ### Escalation episodes
 
@@ -123,6 +124,11 @@ An episode covers the items due together for one owner-local day (stored in the 
    `callEscalationEnabled`, `ownerRingEnabled`, a valid `ownerPhone`, an item kind in `callKinds`, `phone_stopped` clear, under
    `maxCallsPerDay`, `maxRingsPerHour` and `minRingGapSeconds`, and not in quiet hours. Rate limits and quiet hours make the
    episode wait; permanent blocks close it as `exhausted`.
+
+**At-most-once sends.** Before an SMS or call command runs, one transaction inserts an attempt row (`escalation_events`, `ok=0`,
+`detail='attempt'`) and advances the episode stage; only then does the command run, and the row is updated with the result. A crash,
+a kill or a failed result write therefore never causes a resend: an unknown outcome counts as sent, and all caps and the ring
+limits count attempts. A call attempt that never reports an outcome closes as `no_answer` after 45 minutes.
 
 Episodes end with a reason: `engaged` (an owner DM after the check-in, an inbound text, or an answered call), `done`,
 `rescheduled`, `no_answer` (call not answered, or no outcome within 45 minutes), `call_failed`, `exhausted`, `expired` (6 hours).
@@ -186,14 +192,24 @@ Append-only JSON lines written by other programs under `fcntl.flock`:
 The tick keeps a byte offset in `inbox.offset` (atomic replace), consumes only complete lines, skips and logs malformed lines, and
 dedupes by `message_id` / `call_id` (texts without a `message_id` are deduped by a hash).
 
-* `sms_reply`: ignored unless `from` contains the digits of `ownerPhone` (so a stranger texting the number cannot count as engagement).
-  Otherwise it records engagement, ends open episodes as `engaged`, Haiku classifies it against today's open items
-  (`{"intents": [{"item_id", "action": "done"|"snooze"|"skip_today"|"none", "minutes"}]}`), the tick applies the intents, sends one
-  short acknowledgement text (not counted in `maxSmsPerDay`) and adds a Discord note ("You texted: ... I marked ...").
-  If classification fails, a one-word "done" or "later" reply is handled deterministically.
-* `call_outcome` `answered`: records engagement, classifies the transcript the same way, and latches `phone_stopped` when the
-  transcript contains a stop request (`is_verbal_stop_request`). Any other outcome closes the episode as `no_answer` and adds a
-  Discord note. Unknown episode or mismatched call id is ignored.
+* `sms_reply` sender check: the last 10 digits of the sender's local part (before `@`, or the whole value) must equal the last 10
+  digits of `ownerPhone`. Otherwise the text is ignored. If `ownerPhone` is unset, texts are ignored, the tick logs it once per run
+  and adds one Discord note per local day saying so.
+* `sms_reply` from the owner records engagement and ends open episodes as `engaged`. Haiku classifies it
+  (`{"intents": [{"item_id", "action": "done"|"snooze"|"skip_today"|"none", "minutes"}]}`) against **only** the items due now or
+  belonging to an open or recently ended (within 3 hours) episode, and intents for any other item id are ignored, so a morning
+  "done" cannot complete an evening item. If classification fails, a one-word "done" or "later" reply is handled deterministically
+  for the same scope.
+  * Applied an intent, or arrived while an episode was open or recently ended: Discord note ("You texted: ... I marked ...") plus
+    one short acknowledgement text (not counted in `maxSmsPerDay`, at most one per inbound message).
+  * Otherwise (unrelated text, nothing open): no SMS. One Discord note: `You texted me: "..." It wasn't about a check-in, so I didn't
+    change anything.` (quoted text sanitized, at most 300 chars). It still counts as engagement.
+* `call_outcome` `answered`: records engagement. Only lines starting with `Scarlett:` are used (the call worker also writes
+  `Bridget:`, `Voicemail:`, `Bridget (voicemail):` and `(call connected)` lines, which are ignored); they are classified like a text
+  (the tail is kept when truncating) and `phone_stopped` is latched only if one of Scarlett's lines contains a stop request
+  (`is_verbal_stop_request`). Any other outcome closes the episode as `no_answer` and adds a Discord note, but only when the episode
+  was still open (a late outcome for a closed episode is ignored). Unknown episode or mismatched call id is ignored.
+* A single inbox line over 1 MiB without a newline is skipped (to the next newline, or to EOF) and logged instead of stalling the inbox.
 
 ## 5. Admin CLI (owner/operator only, never a model tool)
 
@@ -205,7 +221,8 @@ python -m butler.admin [--data-dir DIR] <command>
   settings-set KEY VALUE                   VALUE is JSON, validated (e.g. settings-set dailyLimit 5)
   add-daily --title T --time HH:MM [--grace N] [--kind non_negotiable]
   list | done ID | snooze ID --minutes N | delete ID
-  tick [--dry-run]                         dry run: no sends, no claude calls, no state changes; prints PLAN lines
+  tick [--dry-run]                         dry run: no sends, no claude calls; works on a throwaway copy of the data dir so the real
+                                           sqlite files are never opened or written; prints PLAN lines
   stop-calls | resume-calls                latch / clear phone_stopped
   inbox-append --type sms_reply --from A --text T [--message-id M]
 ```
@@ -240,6 +257,8 @@ Run it from the plugin directory (or with it on `PYTHONPATH`) as the same user a
   `gateway.session_context` source, not observed live. Verify with a message in your DM and one in a server.
 * Whether Hermes accepts the new `plugins.entries.butler.settings.*` keys without declaring them in `plugin.yaml` `config_schema` was
   not verified (they are read straight from config, like upstream's other settings).
+* Escalation is at-most-once by design: if a text or call command dies after sending, nothing retries it (the cost is a possibly
+  unsent escalation, never a repeated one).
 * Daily items without `daily_time` become due at the first tick after local midnight; use quiet hours or `daily_time`.
 * The pre-existing failure `tests/test_phone.py::test_inbound_screening_links_open_plans_and_parks_clean_wake` (LiveKit path) is
   unchanged.
