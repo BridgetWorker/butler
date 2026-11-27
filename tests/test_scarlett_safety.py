@@ -315,7 +315,7 @@ def test_safer_defaults_and_new_setting_validation():
     assert d['wakeDelivery'] == 'external' and d['addressAs'] == ''
     assert (d['smsEnabled'], d['smsAfterMinutes'], d['maxSmsPerDay']) == (True, 15, 4)
     assert (d['callEscalationEnabled'], d['callAfterMinutes'], d['maxCallsPerDay']) == (True, 15, 3)
-    assert d['callKinds'] == ['non_negotiable', 'commitment']
+    assert d['callKinds'] == ['non_negotiable']
     validate(d)
     for bad in (
         {'wakeDelivery': 'push'}, {'smsAfterMinutes': 4}, {'smsAfterMinutes': 241}, {'maxSmsPerDay': 21},

@@ -68,6 +68,8 @@ def read_new(data_dir, log=lambda msg: None) -> tuple[list[dict], int]:
     """Return (valid events, new byte offset). Malformed lines are skipped and logged.
 
     Only complete (newline-terminated) lines are consumed so a writer mid-append is picked up next run.
+    Each event carries `_start`/`_end` byte offsets of its line. A line over MAX_READ_BYTES with no newline
+    is skipped (to the next newline, or to EOF) so it cannot stall the inbox forever.
     The offset is NOT persisted here: call :func:`commit_offset` after processing.
     """
     path = inbox_path(data_dir)
@@ -83,8 +85,24 @@ def read_new(data_dir, log=lambda msg: None) -> tuple[list[dict], int]:
             if offset > size:
                 log(f'inbox shrank (offset {offset} > size {size}); restarting from 0')
                 offset = 0
-            handle.seek(offset)
-            data = handle.read(MAX_READ_BYTES)
+            while True:
+                handle.seek(offset)
+                data = handle.read(MAX_READ_BYTES)
+                if b'\n' in data or len(data) < MAX_READ_BYTES:
+                    break
+                # more than MAX_READ_BYTES buffered with no newline: skip forward to the next newline
+                skipped_to = offset + len(data)
+                while True:
+                    more = handle.read(MAX_READ_BYTES)
+                    if not more:
+                        break
+                    pos = more.find(b'\n')
+                    if pos >= 0:
+                        skipped_to += pos + 1
+                        break
+                    skipped_to += len(more)
+                log(f'skipped an oversized inbox line ({skipped_to - offset} bytes without a newline)')
+                offset = skipped_to
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
     last_newline = data.rfind(b'\n')
@@ -92,7 +110,9 @@ def read_new(data_dir, log=lambda msg: None) -> tuple[list[dict], int]:
         return [], offset
     chunk = data[: last_newline + 1]
     events = []
+    position = offset
     for number, raw in enumerate(chunk.split(b'\n')[:-1], start=1):
+        start, position = position, position + len(raw) + 1
         if not raw.strip():
             continue
         try:
@@ -104,6 +124,7 @@ def read_new(data_dir, log=lambda msg: None) -> tuple[list[dict], int]:
         if reason:
             log(f'skipped invalid inbox line {number}: {reason}')
             continue
+        record['_start'], record['_end'] = start, position
         events.append(record)
     return events, offset + len(chunk)
 

@@ -445,6 +445,7 @@ def test_calls_allowed_only_in_leading_episodes(tmp_path, persistence, call_epis
 
 
 def test_items_due_together_are_coalesced_into_one_episode_message_sms_and_call(env):
+    env.settings(callKinds=['non_negotiable', 'commitment'])
     env.add('Meds')
     env.add('Stretch', kind='commitment')
     out = env.tick()
@@ -600,7 +601,7 @@ def test_answered_call_classifies_transcript_and_closes_episode(env):
     env.tick(minutes(30))
     env.composer.classify_result = [{'item_id': item['id'], 'action': 'done', 'minutes': 60}]
     env.inbox({'type': 'call_outcome', 'call_id': 'call-1', 'episode_id': env.episodes()[0]['id'],
-               'outcome': 'answered', 'transcript': 'yes I took them', 'started_at': '2026-11-11T18:31:00Z',
+               'outcome': 'answered', 'transcript': '(call connected)\nBridget: Did you take your meds?\nScarlett: yes I took them', 'started_at': '2026-11-11T18:31:00Z',
                'ended_at': '2026-11-11T18:32:00Z'})
     out = env.tick(minutes(33))
     store = env.store()
@@ -619,7 +620,7 @@ def test_verbal_stop_request_in_transcript_latches_phone_stopped(env):
     env.tick(minutes(15))
     env.tick(minutes(30))
     env.inbox({'type': 'call_outcome', 'call_id': 'call-1', 'outcome': 'answered',
-               'transcript': 'please stop calling me', 'episode_id': env.episodes()[0]['id']})
+               'transcript': 'Bridget: hi\nScarlett: please stop calling me', 'episode_id': env.episodes()[0]['id']})
     out = env.tick(minutes(33))
     assert PhoneStore(env.dir).is_phone_stopped()
     assert 'will not call you again' in out

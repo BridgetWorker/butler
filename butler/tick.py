@@ -9,7 +9,10 @@ from __future__ import annotations
 import argparse
 import fcntl
 import os
+import shutil
 import sys
+import tempfile
+import time
 import traceback
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -32,7 +35,9 @@ LOG_MAX_BYTES = 1024 * 1024
 LOG_KEEP_BYTES = 256 * 1024
 MIN_SKIP_HOLD_MINUTES = 30
 OPEN_ITEM_LIMIT = 20
-FALLBACK_WINDOW = timedelta(hours=6)
+FALLBACK_WINDOW = timedelta(hours=3)
+TICK_BUDGET_SECONDS = 100
+UNRELATED_NOTE_LIMIT = 300
 
 _DONE_WORDS = frozenset({'done', 'did it', 'finished', 'completed', 'yes done', 'all done', 'done thanks'})
 _LATER_WORDS = frozenset({'later', 'not now', 'snooze', 'in a bit', 'busy', 'later please'})
@@ -63,6 +68,17 @@ def _digits(value) -> str:
     return ''.join(ch for ch in str(value or '') if ch.isdigit())
 
 
+def owner_lines(transcript) -> str:
+    """Only what Scarlett said: lines starting with "Scarlett:" (the call worker also writes Bridget:, Voicemail:,
+    Bridget (voicemail): and "(call connected)" lines, which must never drive classification or the stop latch)."""
+    out = []
+    for line in str(transcript or '').splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith('scarlett:'):
+            out.append(stripped[len('scarlett:'):].strip())
+    return '\n'.join(part for part in out if part)
+
+
 def _normalize_reply(text: str) -> str:
     return ' '.join(''.join(ch if ch.isalnum() or ch.isspace() else ' ' for ch in text.lower()).split())
 
@@ -80,6 +96,8 @@ class Tick:
         dry_run: bool = False,
         config_timezone: str = '',
         log=None,
+        clock=time.monotonic,
+        budget_seconds: float = TICK_BUDGET_SECONDS,
     ):
         self.data_dir = Path(data_dir)
         self.host = host if isinstance(host, dict) else {}
@@ -90,6 +108,10 @@ class Tick:
         self.dry_run = dry_run
         self.config_timezone = config_timezone
         self.log = log or (TickLog(None) if dry_run else TickLog(self.data_dir / 'tick.log'))
+        self.clock = clock
+        self.budget_seconds = budget_seconds
+        self._deadline = None
+        self._owner_unset_logged = False
         self.plans: list[str] = []
         self.settings: dict = {}
         self.tz = 'UTC'
@@ -119,18 +141,30 @@ class Tick:
     def _is_open(self, item: dict | None) -> bool:
         return bool(item) and item['status'] == 'active' and item['due_at'] <= self.now
 
+    def _budget_ok(self) -> bool:
+        """False once the tick-wide deadline has passed: no new claude call, sms or call command may start."""
+        return self._deadline is None or self.clock() < self._deadline
+
     def _open_items(self, store, ids) -> list[dict]:
         return [it for it in (store.get(i) for i in ids) if self._is_open(it)]
 
-    def _today_open_items(self, store) -> list[dict]:
-        day = self._local_day()
+    def _recent_episodes(self, store) -> list[dict]:
+        """Open episodes plus episodes that ended within FALLBACK_WINDOW."""
+        return [ep for ep in store.list_episodes()
+                if ep['status'] == 'open' or (ep.get('ended_at') and self.now - ep['ended_at'] <= FALLBACK_WINDOW)]
+
+    def _scope_items(self, store, episodes=None) -> list[dict]:
+        """Items a text may act on: due now, or part of an open/recently ended episode. Nothing else."""
+        episodes = self._recent_episodes(store) if episodes is None else episodes
+        in_episode = {i for ep in episodes for i in ep['item_ids']}
         out = []
-        for it in store.list():
-            if it['status'] not in ('active', 'submitted'):
+        for item in store.list():
+            if item['status'] not in ('active', 'submitted'):
                 continue
-            if it.get('completed_day') == day:
+            if item.get('completed_day') == self._local_day():
                 continue
-            out.append(it)
+            if self._is_open(item) or item['id'] in in_episode:
+                out.append(item)
         return out[:OPEN_ITEM_LIMIT]
 
     def _sms_command(self):
@@ -144,6 +178,24 @@ class Tick:
     # ---- main ------------------------------------------------------------------------------
 
     def run(self) -> str:
+        self._deadline = self.clock() + self.budget_seconds
+        if not self.dry_run:
+            return self._run()
+        # Dry run works on a throwaway copy of the data dir so the real sqlite files are never opened,
+        # migrated or written.
+        original = self.data_dir
+        with tempfile.TemporaryDirectory(prefix='butler-dry-') as tmp:
+            if original.is_dir():
+                for entry in original.iterdir():
+                    if entry.is_file() and entry.name != 'tick.lock':
+                        shutil.copy2(entry, Path(tmp) / entry.name)
+            self.data_dir = Path(tmp)
+            try:
+                return self._run()
+            finally:
+                self.data_dir = original
+
+    def _run(self) -> str:
         try:
             self.settings = load_settings(self.data_dir)
         except (ValueError, OSError) as exc:
@@ -174,6 +226,11 @@ class Tick:
                 self.plan(f'process {len(events)} pending inbox event(s)')
             return
         for record in events:
+            if not self._budget_ok():
+                # Out of time: leave this line and the rest for the next tick (do not advance past them).
+                new_offset = record['_start']
+                self.log('tick time budget used up; remaining inbox lines deferred')
+                break
             key = inbox.dedupe_key(record)
             if not store.mark_inbox_seen(key, self.now):
                 self.log(f'inbox duplicate skipped ({record["type"]})')
@@ -188,8 +245,20 @@ class Tick:
         inbox.commit_offset(self.data_dir, new_offset)
 
     def _is_owner_sender(self, sender) -> bool:
+        """Equality of the last 10 digits of the sender's local part with the last 10 digits of ownerPhone."""
         owner_digits = _digits(self.settings.get('ownerPhone'))[-10:]
-        return bool(sender) and len(owner_digits) >= 7 and owner_digits in _digits(sender)
+        if not sender or len(owner_digits) < 7:
+            return False
+        local = str(sender).split('@', 1)[0]
+        return _digits(local)[-10:] == owner_digits
+
+    def _note_owner_phone_unset(self, store) -> None:
+        if not self._owner_unset_logged:
+            self._owner_unset_logged = True
+            self.log('inbound text ignored: ownerPhone is not set')
+        if store.count_escalation_events('notice', self._day_start(), ok_only=False) == 0:
+            store.record_escalation_event(None, 'notice', self.now, ok=True, ref='owner_phone_unset')
+            store.add_discord_note('I got a text but ownerPhone is not set, so I am ignoring texts until it is.', self.now)
 
     def _close_open_episodes(self, store, reason: str, only_id: str | None = None) -> None:
         for ep in store.list_episodes(status='open'):
@@ -219,6 +288,8 @@ class Tick:
         if not items:
             return []
         try:
+            if not self._budget_ok():
+                raise ComposerError('tick time budget used up')
             return self.composer.classify(source, text, [self._view(it) for it in items])
         except ComposerError as exc:
             self.log(f'classifier failed ({exc}); using deterministic fallback')
@@ -261,19 +332,29 @@ class Tick:
         return ' '.join(parts) if parts else 'No changes made.'
 
     def _handle_sms_reply(self, store, record: dict) -> None:
+        if not self.settings.get('ownerPhone'):
+            self._note_owner_phone_unset(store)
+            return
         if not self._is_owner_sender(record.get('from')):
             self.log('inbound text ignored: sender did not match the owner')
             return
         received = inbox.parse_time(record.get('received_at'), self.now)
         store.note_user_reply(min(received, self.now))
         text = record['text']
-        open_eps = store.list_episodes(status='open')
+        episodes = self._recent_episodes(store)  # open, or ended within the last 3 hours
+        open_eps = [ep for ep in episodes if ep['status'] == 'open']
         fallback_items = self._recent_episode_items(store)
+        items = self._scope_items(store, episodes)
         self._close_open_episodes(store, 'engaged')
-        items = self._today_open_items(store)
         intents = self._classify('sms', text, items, fallback_items)
         done, snoozed, skipped = self._apply_intents(store, intents, items)
+        applied = bool(done or snoozed or skipped)
         self.log(f'inbound text handled: {len(intents)} intent(s), {len(open_eps)} episode(s) closed')
+        if not applied and not episodes:
+            shown = ' '.join(sanitize(text, UNRELATED_NOTE_LIMIT).split())
+            store.add_discord_note(
+                f'You texted me: "{shown}". It wasn\'t about a check-in, so I didn\'t change anything.', self.now)
+            return
         shown = ' '.join(sanitize(text, 140).split())
         store.add_discord_note(f'You texted: "{shown}". {self._summary(done, snoozed, skipped)}', self.now)
         self._send_ack(store, done, snoozed, skipped, open_eps[-1]['id'] if open_eps else None)
@@ -282,10 +363,21 @@ class Tick:
         command = self._sms_command()
         if not self.settings.get('smsEnabled') or command is None:
             return
+        if not self._budget_ok():
+            self.log('acknowledgement sms skipped: tick time budget used up')
+            return
         body = compose.template_ack(done, snoozed, skipped)
+        event_id = store.begin_attempt(episode_id, 'sms_ack', self.now)
         ok, ref, detail = escalation.send_sms(command, body, runner=self.sms_runner)
-        store.record_escalation_event(episode_id, 'sms_ack', self.now, ok=ok, ref=ref, detail=detail)
+        self._finish(store, event_id, ok, ref, detail)
         self.log(f'acknowledgement sms {"sent" if ok else "failed: " + detail}')
+
+    def _finish(self, store, event_id, ok, ref, detail) -> None:
+        """Record an attempt's result. The attempt row already counts, so a failure here cannot cause a resend."""
+        try:
+            store.finish_attempt(event_id, ok, ref, detail)
+        except Exception as exc:
+            self.log(f'could not record attempt result ({type(exc).__name__}); attempt still counted')
 
     def _handle_call_outcome(self, store, record: dict) -> None:
         call_id = record['call_id'].strip()
@@ -302,14 +394,17 @@ class Tick:
         store.record_escalation_event(episode['id'], 'call_outcome', self.now, ok=outcome == 'answered',
                                       ref=call_id, detail=outcome)
         if outcome != 'answered':
-            store.close_episode(episode['id'], 'no_answer', self.now)
-            store.add_discord_note(f'I tried calling you but did not reach you ({outcome.replace("_", " ")}).', self.now)
-            self.log(f'call outcome {outcome}: episode closed')
+            if store.close_episode(episode['id'], 'no_answer', self.now):
+                store.add_discord_note(
+                    f'I tried calling you but did not reach you ({outcome.replace("_", " ")}).', self.now)
+                self.log(f'call outcome {outcome}: episode closed')
+            else:
+                self.log(f'late call outcome {outcome} for an already closed episode ignored')
             return
         store.note_user_reply(self.now)
         fallback = [it for it in (store.get(i) for i in episode['item_ids']) if it and it['status'] in ('active', 'submitted')]
         store.close_episode(episode['id'], 'engaged', self.now)
-        transcript = str(record.get('transcript') or '')
+        transcript = owner_lines(record.get('transcript'))
         done = snoozed = skipped = []
         if transcript.strip():
             intents = self._classify('call', transcript, fallback, fallback)
@@ -342,7 +437,8 @@ class Tick:
         if ep['stage'] == 'call':
             if ep.get('call_at') and now - ep['call_at'] >= timedelta(minutes=escalation.CALL_OUTCOME_WAIT_MINUTES):
                 self._end(store, ep, 'no_answer')
-                store.add_discord_note('I tried calling you but did not hear back.', now)
+                if not self.dry_run:
+                    store.add_discord_note('I tried calling you but did not hear back.', now)
             return
         if self.dry_run:
             self._plan_advance(ep)
@@ -351,17 +447,24 @@ class Tick:
         if not outreach['allowed']:
             self.log(f'episode {ep["id"]} waiting: {outreach["reason"]}')
             return
+        if not self._budget_ok():
+            self.log(f'episode {ep["id"]} deferred: tick time budget used up')
+            return
         if ep['stage'] == 'discord':
             if now - ep['discord_at'] < timedelta(minutes=int(self.settings['smsAfterMinutes'])):
                 return
             state = self._try_sms(store, ep, open_items)
             if state == 'wait':
                 return
-            store.update_episode(ep['id'], stage='sms', sms_at=now if state in ('sent', 'failed') else None)
+            if state == 'skipped':
+                store.update_episode(ep['id'], stage='sms')
             ep = store.get_episode(ep['id'])
         if ep['stage'] == 'sms':
             reference = ep.get('sms_at') or ep['discord_at']
             if now - reference < timedelta(minutes=int(self.settings['callAfterMinutes'])):
+                return
+            if not self._budget_ok():
+                self.log(f'episode {ep["id"]} call deferred: tick time budget used up')
                 return
             state = self._try_call(store, ep, open_items)
             if state == 'failed':
@@ -380,6 +483,9 @@ class Tick:
             self.plan(f'episode {ep["id"]}: waiting at stage {ep["stage"]}')
 
     def _end(self, store, ep: dict, reason: str) -> None:
+        if self.dry_run:
+            self.plan(f'episode {ep["id"]}: would close ({reason})')
+            return
         if store.close_episode(ep['id'], reason, self.now):
             self.log(f'episode {ep["id"]} closed: {reason}')
 
@@ -388,20 +494,24 @@ class Tick:
         if not self.settings.get('smsEnabled') or command is None:
             self.log(f'episode {ep["id"]}: sms skipped (disabled or no sms_command)')
             return 'skipped'
-        if store.count_escalation_events('sms', self._day_start()) >= int(self.settings['maxSmsPerDay']):
+        if store.count_escalation_events('sms', self._day_start(), ok_only=False) >= int(self.settings['maxSmsPerDay']):
             self.log(f'episode {ep["id"]}: sms skipped (daily cap)')
             return 'skipped'
         views = [self._view(it) for it in open_items]
         address = self.settings.get('addressAs', '')
         try:
+            if not self._budget_ok():
+                raise ComposerError('tick time budget used up')
             body = self.composer.write('sms', views, tone=self.settings['tone'], address_as=address,
                                        local_time=self._local_clock())
         except ComposerError as exc:
             self.log(f'sms composer failed ({exc}); using template')
             body = compose.template_sms(open_items, address)
         body = clean_text(body, compose.SMS_LIMIT)
+        # At-most-once: the attempt row and the stage advance are committed BEFORE the command runs.
+        event_id = store.begin_attempt(ep['id'], 'sms', self.now, stage='sms', sms_at=self.now)
         ok, ref, detail = escalation.send_sms(command, body, runner=self.sms_runner)
-        store.record_escalation_event(ep['id'], 'sms', self.now, ok=ok, ref=ref, detail=detail)
+        self._finish(store, event_id, ok, ref, detail)
         self.log(f'episode {ep["id"]}: sms {"sent" if ok else "failed: " + detail}')
         return 'sent' if ok else 'failed'
 
@@ -429,16 +539,18 @@ class Tick:
             return blocked(f'ownerPhone rejected: {exc.code}')
         if PhoneStore(self.data_dir).is_phone_stopped():
             return blocked('phone_stopped latch')
-        if store.count_escalation_events('call', self._day_start()) >= int(s['maxCallsPerDay']):
+        if store.count_escalation_events('call', self._day_start(), ok_only=False) >= int(s['maxCallsPerDay']):
             return blocked('daily call cap')
-        if store.count_escalation_events('call', now - timedelta(hours=1)) >= int(s['maxRingsPerHour']):
+        if store.count_escalation_events('call', now - timedelta(hours=1), ok_only=False) >= int(s['maxRingsPerHour']):
             return blocked('hourly ring limit', 'wait')
-        last = store.last_escalation_event_at('call')
+        last = store.last_escalation_event_at('call', ok_only=False)
         if last is not None and (now - last).total_seconds() < int(s['minRingGapSeconds']):
             return blocked('minimum ring gap', 'wait')
         views = [self._view(it) for it in eligible]
         address = s.get('addressAs', '')
         try:
+            if not self._budget_ok():
+                raise ComposerError('tick time budget used up')
             brief, opening = self.composer.write_call(views, tone=s['tone'], address_as=address,
                                                       local_time=self._local_clock())
         except ComposerError as exc:
@@ -452,12 +564,19 @@ class Tick:
             'opening': clean_text(opening, compose.OPENING_LIMIT),
             'inbox': str(inbox.inbox_path(self.data_dir).resolve()),
         }
+        # At-most-once: the attempt row and stage='call' are committed BEFORE the command runs, so an unknown
+        # outcome (crash, kill, lost record) counts as placed and is never retried.
+        event_id = store.begin_attempt(ep['id'], 'call', now, stage='call', call_at=now)
         ok, call_id, detail = escalation.place_call(command, payload, runner=self.call_runner)
-        store.record_escalation_event(ep['id'], 'call', now, ok=ok, ref=call_id, detail=detail)
+        self._finish(store, event_id, ok, call_id, detail)
         self.log(f'episode {ep["id"]}: call to {mask_phone(to_number)} {"placed" if ok else "failed: " + detail}')
         if not ok:
             return 'failed'
-        store.update_episode(ep['id'], stage='call', call_at=now, call_id=call_id or None)
+        if call_id:
+            try:
+                store.update_episode(ep['id'], call_id=call_id)
+            except Exception as exc:
+                self.log(f'could not record call id ({type(exc).__name__})')
         return 'placed'
 
     # ---- new episodes ----------------------------------------------------------------------
@@ -520,6 +639,9 @@ class Tick:
             'minutes_since_owner_message': int((now - last_user).total_seconds() // 60) if last_user else None,
             'unanswered_checkins': engagement['unanswered_wakes'],
         }
+        if not self._budget_ok():
+            self.log('check-in deferred: tick time budget used up')
+            return ''
         try:
             decision = self.composer.triage(views, local_time=self._local_clock(), tone=s['tone'],
                                             persistence=s['persistence'], context=context)
@@ -543,6 +665,8 @@ class Tick:
             return ''
         address = s.get('addressAs', '')
         try:
+            if not self._budget_ok():
+                raise ComposerError('tick time budget used up')
             text = self.composer.write('discord', views, tone=s['tone'], address_as=address,
                                        local_time=self._local_clock())
         except ComposerError as exc:
@@ -567,8 +691,13 @@ class Tick:
         included = []
         for note in store.pending_discord_notes():
             line = discord_safe(' '.join(note['text'].split()))
-            if total + 1 + len(line) > OUTPUT_LIMIT:
-                break
+            room = OUTPUT_LIMIT - total - (1 if parts else 0)
+            if len(line) > room:
+                if parts and len(line) <= OUTPUT_LIMIT:
+                    break  # fits in a message of its own: send it next tick
+                if room < 40:
+                    break
+                line = line[: room - 3].rstrip() + '...'  # larger than any message: truncate, never block the queue
             parts.append(line)
             total += 1 + len(line)
             included.append(note['id'])

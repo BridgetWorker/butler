@@ -246,6 +246,38 @@ class ResponsibilityStore:
             (episode_id, channel, stamp(now), 1 if ok else 0, str(ref or ''), str(detail or '')[:300]),
         )
 
+    def begin_attempt(self, episode_id, channel, now, *, stage=None, sms_at=None, call_at=None) -> int:
+        """At-most-once: in ONE transaction record an attempt row (ok=0, detail='attempt') and advance the
+        episode stage, BEFORE the external command runs. Returns the event id for finish_attempt."""
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            cur = self.db.execute(
+                "INSERT INTO escalation_events(episode_id,channel,at,ok,ref,detail) VALUES (?,?,?,0,'','attempt')",
+                (episode_id, channel, stamp(now)),
+            )
+            sets, params = [], []
+            for column, value in (('stage', stage), ('sms_at', sms_at), ('call_at', call_at)):
+                if value is not None:
+                    sets.append(f'{column}=?')
+                    params.append(stamp(value) if column != 'stage' else value)
+            if sets:
+                self.db.execute(
+                    f"UPDATE escalation_episodes SET {', '.join(sets)} WHERE id=? AND status='open'",
+                    (*params, episode_id),
+                )
+            self.db.execute('COMMIT')
+            return cur.lastrowid
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK')
+            raise
+
+    def finish_attempt(self, event_id, ok, ref='', detail='') -> None:
+        self.db.execute(
+            'UPDATE escalation_events SET ok=?,ref=?,detail=? WHERE id=?',
+            (1 if ok else 0, str(ref or ''), str(detail or '')[:300], event_id),
+        )
+
     def count_escalation_events(self, channel, since, *, ok_only=True) -> int:
         sql = 'SELECT COUNT(*) FROM escalation_events WHERE channel=? AND at>=?'
         if ok_only:

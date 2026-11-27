@@ -75,8 +75,8 @@ def cmd_status(args, data_dir) -> int:
               f'phone_stopped: {PhoneStore(data_dir).is_phone_stopped()}')
         quota = Policy(data_dir).wake_quota_status(now, fallback_timezone=tz)
         print(f'discord check-ins today: {quota["used_today"]}/{quota["daily_limit"] if quota["daily_limit"] is not None else "unlimited"}'
-              f'   sms today: {store.count_escalation_events("sms", day_start)}/{settings["maxSmsPerDay"]}'
-              f'   calls today: {store.count_escalation_events("call", day_start)}/{settings["maxCallsPerDay"]}')
+              f'   sms today: {store.count_escalation_events("sms", day_start, ok_only=False)}/{settings["maxSmsPerDay"]}'
+              f'   calls today: {store.count_escalation_events("call", day_start, ok_only=False)}/{settings["maxCallsPerDay"]}')
         print('items:')
         items = store.list()
         for item in items:

@@ -81,7 +81,7 @@ def defaults():
         maxSmsPerDay=4,
         callEscalationEnabled=True,
         callAfterMinutes=15,
-        callKinds=['non_negotiable', 'commitment'],
+        callKinds=['non_negotiable'],
         maxCallsPerDay=3,
     )
 
