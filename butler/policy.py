@@ -251,6 +251,24 @@ class Policy:
         except (OSError, ValueError, TypeError):
             return {'allowed': False, 'reason': 'invalid_configuration', 'in_quiet_hours': False, 'quiet_until': None}
 
+    def evaluate_outreach(self, now: datetime, *, fallback_timezone: str = '') -> dict:
+        """Pause + quiet-hours check for non-Discord escalation channels (sms, calls); never consumes quota."""
+        if not _is_aware_datetime(now):
+            return {'allowed': False, 'reason': 'invalid_now'}
+        try:
+            settings = load(self.directory)
+            if settings['paused']:
+                return {'allowed': False, 'reason': 'paused'}
+            tz_name = str(settings['timezone'] or fallback_timezone)
+            if settings['quietEnabled'] and not tz_name:
+                return {'allowed': False, 'reason': 'timezone_required'}
+            tz = _resolve_zone(tz_name) if tz_name else ZoneInfo('UTC')
+            if _quiet_end_for_settings(settings, now, tz) is not None:
+                return {'allowed': False, 'reason': 'quiet_hours'}
+            return {'allowed': True, 'reason': 'ok'}
+        except (OSError, ValueError, TypeError):
+            return {'allowed': False, 'reason': 'invalid_configuration'}
+
     def release_wake(self, now, *, fallback_timezone: str = '') -> None:
         """Refund one reserved wake whose delivery the host refused (it never reached the owner)."""
         try:

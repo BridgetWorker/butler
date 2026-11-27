@@ -33,12 +33,27 @@ def load_host_config(config_loader=None) -> dict:
         if config_loader is not None:
             cfg = config_loader()
         else:
-            from hermes_cli.config import load_config
+            try:
+                from hermes_cli.config import load_config
+            except ImportError:
+                # Standalone processes (cron/admin) without Hermes on sys.path: read config.yaml directly.
+                return _read_config_yaml()
             cfg = load_config()
     except Exception:
         log.debug('Butler could not load host config', exc_info=True)
         return {}
     return cfg if isinstance(cfg, dict) else {}
+
+
+def _read_config_yaml() -> dict:
+    try:
+        import yaml
+        from .paths import hermes_home
+        with open(hermes_home() / 'config.yaml', encoding='utf-8') as handle:
+            data = yaml.safe_load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def host_settings(config_loader=None, *, config=None) -> dict:
