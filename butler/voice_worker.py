@@ -23,6 +23,7 @@ import asyncio
 from datetime import datetime, timezone
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -852,6 +853,15 @@ def run_worker_cli(argv: list[str] | None = None) -> int:
     parser.add_argument('--agent-name', default='', help='Override LiveKit agent_name')
     parser.add_argument('--hermes-bin', default='', help='Path to hermes CLI binary for ask_butler')
     args = parser.parse_args(argv)
+
+    if args.mode in ('start', 'dev') and os.environ.get('BUTLER_ENABLE_VOICE_WORKER') != '1':
+        # The Scarlett build never runs the voice worker (it passes caller speech to `hermes chat`).
+        print(
+            'butler.voice_worker is disabled in this build. Set BUTLER_ENABLE_VOICE_WORKER=1 only if you '
+            'deliberately accept running caller speech through `hermes chat`.',
+            file=sys.stderr,
+        )
+        return 2
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else butler_data_dir(create=False)
     settings = load_settings(data_dir)

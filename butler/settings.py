@@ -20,8 +20,18 @@ _BOOL_KEYS = (
     'skillNudgesEnabled', 'gatewayRestartNotifications',
     'gatewayMessageTimestamps', 'naturalStatusStyle',
     'phoneEnabled', 'ownerRingEnabled', 'quietHoursBreakthrough',
-    'inboundScreeningEnabled',
+    'inboundScreeningEnabled', 'smsEnabled', 'callEscalationEnabled',
 )
+
+WAKE_DELIVERY_MODES = ('external', 'inject')
+CALL_KIND_CHOICES = ('commitment', 'non_negotiable', 'check_in', 'watch', 'open_loop')
+# key -> (low, high) for the escalation integer settings.
+_ESCALATION_INT_RANGES = {
+    'smsAfterMinutes': (5, 240),
+    'maxSmsPerDay': (0, 20),
+    'callAfterMinutes': (5, 240),
+    'maxCallsPerDay': (0, 10),
+}
 
 _E164_RE = re.compile(r'^\+[1-9]\d{6,14}$')
 _AGENT_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -30,12 +40,13 @@ _AGENT_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 def defaults():
     return dict(
         displayName='',
+        addressAs='',
         timezone='',
         tone='Balanced',
         persistence='Occasional',
-        dailyLimit=None,
-        maxUnanswered=5,
-        minWakeGapMinutes=1,
+        dailyLimit=8,
+        maxUnanswered=3,
+        minWakeGapMinutes=30,
         quietEnabled=False,
         quietStart='',
         quietEnd='',
@@ -64,6 +75,14 @@ def defaults():
         inboundScreeningEnabled=False,
         livekitAgentName='butler-voice',
         callerName='Butler',
+        wakeDelivery='external',
+        smsEnabled=True,
+        smsAfterMinutes=15,
+        maxSmsPerDay=4,
+        callEscalationEnabled=True,
+        callAfterMinutes=15,
+        callKinds=['non_negotiable', 'commitment'],
+        maxCallsPerDay=3,
     )
 
 
@@ -101,6 +120,9 @@ def validate(data):
     display_name = data['displayName']
     if not isinstance(display_name, str) or len(display_name) > 80 or any(ord(c) < 32 for c in display_name):
         raise ValueError('Invalid displayName')
+    address_as = data['addressAs']
+    if not isinstance(address_as, str) or len(address_as) > 40 or any(ord(c) < 32 for c in address_as):
+        raise ValueError('Invalid addressAs')
     if not isinstance(data['timezone'], str) or len(data['timezone']) > 128:
         raise ValueError('Invalid timezone')
     if data['timezone']:
@@ -142,6 +164,15 @@ def validate(data):
         raise ValueError('maxRingsPerHour must be an integer 1-20')
     if type(data['minRingGapSeconds']) is not int or not 30 <= data['minRingGapSeconds'] <= 86400:
         raise ValueError('minRingGapSeconds must be an integer 30-86400')
+    if data['wakeDelivery'] not in WAKE_DELIVERY_MODES:
+        raise ValueError('wakeDelivery must be external or inject')
+    for key, (lo, hi) in _ESCALATION_INT_RANGES.items():
+        if type(data[key]) is not int or not lo <= data[key] <= hi:
+            raise ValueError(f'{key} must be an integer {lo}-{hi}')
+    kinds = data['callKinds']
+    if (not isinstance(kinds, list) or len(set(kinds)) != len(kinds)
+            or any(k not in CALL_KIND_CHOICES for k in kinds)):
+        raise ValueError('callKinds must be a list of unique item kinds')
     if not isinstance(data['livekitAgentName'], str) or not _AGENT_NAME_RE.fullmatch(data['livekitAgentName']):
         raise ValueError('Invalid livekitAgentName')
     if (not isinstance(data['callerName'], str) or not 1 <= len(data['callerName'].strip()) <= 64
@@ -149,6 +180,8 @@ def validate(data):
         raise ValueError('Invalid callerName')
     cleaned = dict(data)
     cleaned['displayName'] = display_name.strip()
+    cleaned['addressAs'] = address_as.strip()
+    cleaned['callKinds'] = list(kinds)
     return cleaned
 
 

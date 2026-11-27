@@ -445,60 +445,37 @@ def test_failed_injection_releases_claim_and_retries_without_advancing_stage(tmp
     assert len(ctx_ok.calls) == 1
 
 
-def test_watcher_polling_establishes_baseline_and_wakes_only_on_file_change(tmp_path):
+def test_file_watchers_are_disabled_and_stored_specs_are_never_read(tmp_path, monkeypatch):
+    """Scarlett build: a stored file watch spec is ignored (never opened/hashed); the item behaves like a check-in."""
     now = datetime(2026, 11, 11, 15, 0, 0, tzinfo=timezone.utc)
     save(tmp_path, dict(defaults(), notificationsEnabled=True, timezone='UTC'))
     store_factory, reg_factory, routes, _ = _make_harness(tmp_path)
     routes.record_route({
-        'route_id': 'r-watch',
-        'kind': 'session_key',
-        'session_key': 'desktop:watch',
-        'origin': None,
-        'platform': 'desktop',
+        'route_id': 'r-watch', 'kind': 'session_key', 'session_key': 'desktop:watch',
+        'origin': None, 'platform': 'desktop',
     })
-
     watched = tmp_path / 'build_status.txt'
     watched.write_text('status=running\n', encoding='utf-8')
-
     db = store_factory()
-    watch_item = db.create(
-        'Monitor build_status.txt',
-        now - timedelta(seconds=1),
-        interval_seconds=60,
-        kind='watch',
-        route_id='r-watch',
-        metadata={'watch': {'kind': 'file', 'path': str(watched)}},
+    db.create(
+        'Monitor build_status.txt', now - timedelta(seconds=1), interval_seconds=60, kind='watch',
+        route_id='r-watch', metadata={'watch': {'kind': 'file', 'path': str(watched)}},
     )
     db.close()
 
+    import butler.watchers as watchers
+
+    def boom(*args, **kwargs):
+        raise AssertionError('watcher engine must never run')
+
+    monkeypatch.setattr(watchers.WatcherEngine, 'check', boom)
     ctx = FakeHostContext(accepted=True)
-    clock = [now]
-    runner = Runner(ctx, store_factory, directory=tmp_path, route_registry_factory=reg_factory, now_fn=lambda: clock[0])
-
-    # First check establishes baseline -> no wake
-    r1 = runner.tick()
-    assert r1['watches_unchanged'] == 1
-    assert r1['injected'] == 0
-    assert not ctx.calls
-
-    # Second check after interval with identical content -> no wake
-    clock[0] = now + timedelta(seconds=65)
-    r2 = runner.tick()
-    assert r2['watches_unchanged'] == 1
-    assert r2['injected'] == 0
-    assert not ctx.calls
-
-    # Modify file -> third check wakes user with change details
-    watched.write_text('status=failed exit_code=2\n', encoding='utf-8')
-    clock[0] = now + timedelta(seconds=130)
-    r3 = runner.tick()
-    assert r3['injected'] == 1
-    assert len(ctx.calls) == 1
-    assert ctx.calls[0][0] == 'Butler check-in.'
+    runner = Runner(ctx, store_factory, directory=tmp_path, route_registry_factory=reg_factory, now_fn=lambda: now)
+    res = runner.tick()
+    assert res['injected'] == 1
     db = store_factory()
     hidden = db.db.execute("SELECT payload FROM pending_wakes WHERE route_id='r-watch'").fetchone()['payload']
-    assert 'Monitor build_status.txt' in hidden and 'watch_change:' in hidden and 'digest' in hidden
-    assert db.get(watch_item['id'])['status'] == 'active'
+    assert 'watch_change' not in hidden and str(watched) not in hidden
     db.close()
 
 
@@ -692,7 +669,8 @@ def test_plugin_entrypoint_active_runner_lifecycle(tmp_path, monkeypatch):
     try:
         spec.loader.exec_module(module)
         ctx = FakeHostContext()
-        module.register(ctx)
+        module.register(ctx, config_loader=lambda: {
+            'plugins': {'entries': {'butler': {'settings': {'minimal_tools': False}}}}})
         assert set(ctx.tools) == {'butler_create', 'butler_manage', 'butler_expression', 'butler_controls', 'butler_imessage', 'butler_phone'}
         assert len(ctx.hooks['post_gateway_admission']) == 2
         assert len(ctx.hooks['pre_llm_call']) == 2

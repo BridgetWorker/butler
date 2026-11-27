@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .untrusted import fence
+
 
 TONE_PROFILES: dict[str, dict] = {
     'Gentle': {
@@ -336,28 +338,6 @@ def _format_local_stamp(dt_val: datetime | str | None, tz: ZoneInfo) -> str:
     return loc.strftime('%Y-%m-%d %H:%M %Z')
 
 
-JUDGMENT_RULES = (
-    'JUDGMENT (how a good chief of staff follows up):\n'
-    '1. Read their availability before nudging: recent chat, calendar/time of day, quiet hours, anything they said '
-    '("not now", "busy", "later"). If busy or overloaded, back off or batch; do not stop caring about the item.\n'
-    '2. Learn from reactions: check recent chat for how they responded to earlier nudges like this one. If they '
-    'ignored or brushed off this kind of message, do less of it; if they engaged, keep doing it. Save durable '
-    'preferences ("don\'t remind me about X") to memory immediately.\n'
-    '3. Urgent or blocking with a real time window (deadline, money, something that expires): come back sooner and '
-    'more often, and go louder (voice note where available) only if it truly matters. Casual items: later and lighter.\n'
-    '4. Never repeat a message word for word. Each nudge must add something: a new fact, your best guess, a prepared '
-    'draft, or a smaller next step. No guilt-tripping, no machinery, ids or tool talk.\n'
-    '5. If you are blocked on them, say exactly what you need. If the unanswered count below is rising, space out '
-    'further or stop; continuing when it would annoy rather than help is the wrong call.\n'
-    '6. Never invent a deadline, date, business closing time, or urgency. Preserve only time boundaries the user stated or you verified with a tool. Treat a stated window as a real boundary: if they say “this week,” do not schedule a wake after that week ends unless they extend the window; if it remains unresolved, pause it or ask at the next real exchange instead of silently rolling it into next week. Clarify an ambiguous cutoff before the window closes.\n'
-    '7. Do not create a second responsibility for the same open task. Reuse and reschedule the existing item; after a reply, choose one next checkpoint rather than stacking overlapping reminders.\n'
-    '8. A promise to check back counts only once the item shows a scheduled next time (butler_manage list).\n'
-    '9. Honor timing and outreach boundaries literally. Never wake before a user-stated time they plan to act. If they say “ask me later, but make it the last nudge today,” schedule at most one later check-in that day; do not add any more that day. If they say only “last nudge today” without asking for another, do not schedule another that day.\n'
-    '10. After an explicit ETA, do not wake before it. Make at most one check after the ETA; if they do not respond, do not schedule another countdown until they reply or materially new information changes the situation. This applies even when the ETA falls after an external deadline.\n'
-    '11. No per-level intervals, escalation ladder, or fixed follow-up cadence. Choose every next time from this person’s context and what they said.'
-)
-
-
 def _engagement_line(engagement: dict | None, now_utc: datetime, tz: ZoneInfo) -> str:
     if not engagement:
         return 'ENGAGEMENT: no history recorded yet.'
@@ -366,7 +346,7 @@ def _engagement_line(engagement: dict | None, now_utc: datetime, tz: ZoneInfo) -
     when = _format_local_stamp(last_user, tz) if last_user else 'never seen'
     return (
         f'ENGAGEMENT: unanswered proactive nudges since their last real message: {unanswered}; '
-        f'their last message: {when}. Use this to decide whether to nudge, wait longer, or let it go.'
+        f'their last message: {when}.'
     )
 
 
@@ -390,6 +370,7 @@ def build_action_first_wake_prompt(
     tone_rules = TONE_PROFILES[tone]['voice_rules']
 
     item_lines: list[str] = []
+    note_lines: list[str] = []
     recurring = False
     for idx, item in enumerate(items, start=1):
         item_id = str(item.get('id') or f'item-{idx}')
@@ -401,50 +382,38 @@ def build_action_first_wake_prompt(
         last = _format_local_stamp(item.get('last_nudged_at'), tz)
         deadline_str = _format_local_stamp(item.get('deadline_at'), tz)
         meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
-        extras: list[str] = []
-        if meta.get('notes'):
-            extras.append(f"notes: {meta['notes']}")
-        if meta.get('prep_hint'):
-            extras.append(f"prep_hint: {meta['prep_hint']}")
-        watch_change = item.get('watch_change') or meta.get('watch_change')
-        if watch_change:
-            extras.append(f"watch_change: {watch_change}")
-        extra_suffix = f" | {' ; '.join(extras)}" if extras else ''
         item_lines.append(
             f"- [{idx}] id={item_id} | title=\"{title}\" | kind={kind} | check_in=#{nudge_number} | "
-            f"last_nudged={last} | deadline={deadline_str}{extra_suffix}"
+            f"last_nudged={last} | deadline={deadline_str}"
         )
+        if meta.get('notes'):
+            note_lines.append(f"[{idx}] notes: {meta['notes']}")
+        if meta.get('prep_hint'):
+            note_lines.append(f"[{idx}] hint: {meta['prep_hint']}")
+        watch_change = item.get('watch_change') or meta.get('watch_change')
+        if watch_change:
+            note_lines.append(f"[{idx}] change: {watch_change}")
 
     sections = [
         f"{WAKE_MARKER} ({local_now.strftime('%A %Y-%m-%d %H:%M %Z')}, timezone={effective_timezone}):",
         'Open responsibilities that came due:',
         *item_lines,
+    ]
+    if note_lines:
+        sections.append(fence('item-notes', '\n'.join(note_lines), limit=3000))
+    sections += [
         '',
+        'Write one short message to the owner about these items, or end with just [SILENT] if a message is not worthwhile.',
         (
-            'YOU OWN THE FOLLOW-UP. No schedule decides this for you. Before writing, look at what changed: '
-            'recent chat, how they responded to earlier nudges, calendar/time of day, what is at stake. '
-            'Then decide: nudge now (adding something new, not repeating yourself), stay silent if they are '
-            'busy or it is not worth it, or let it go because it is done or they said not now.'
-        ),
-        (
-            'ACTION-FIRST: do not parrot the title. If a ~30-second prep step helps (check a file/status, draft '
-            'the message, summarize the blocker, shrink it to a 2-minute first step), do it before messaging.'
-        ),
-        (
-            'BEFORE YOU END THIS TURN, close the loop for every item above using butler_manage: '
-            'snooze with `until` set to the next touch YOU choose, or complete/stop if finished or dropped, or pause. '
-            + ('(Items with a recurring interval will recur on their own interval; you may still change it.) ' if recurring else '')
-            + 'If you do nothing the item stays "awaiting your decision" and will NOT wake again by itself.'
+            'Afterwards, use butler_manage to snooze (with `until`), complete, or stop each item that should change'
+            + (' (recurring items come back on their own interval)' if recurring else '')
+            + '. An item you leave alone stays "awaiting your decision" and will not wake again by itself.'
         ),
         _engagement_line(engagement, now_utc, tz),
-        JUDGMENT_RULES,
         (
             f'OWNER PREFERENCES (hints, not a schedule): tone={tone}: {tone_rules} '
-            f'persistence={persistence}: {PERSISTENCE_PROFILES[persistence]["hint"]}'
+            f'persistence={persistence}: {PERSISTENCE_PROFILES[persistence]["summary"]}'
         ),
-        (
-            'OUTPUT RULE: Write directly to the user like a thoughtful human assistant. Never emit bracketed '
-            'system banners, raw ids, or tool talk. If you decide not to message, end with just [SILENT].'
-        ),
+        'OUTPUT RULE: plain human text only, no bracketed banners, raw ids, or tool talk.',
     ]
     return '\n'.join(sections)

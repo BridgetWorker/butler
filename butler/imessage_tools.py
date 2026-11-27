@@ -11,6 +11,7 @@ Message-targeted actions remain disabled until the backend proves membership.
 import json
 
 
+from . import owner
 from .expressions import _session, _EFFECTS, EFFECTS_UNAVAILABLE
 
 POLLS_UNAVAILABLE = ('iMessage polls are unavailable: Hermes has no public plugin route for them yet '
@@ -165,4 +166,4 @@ def register_imessage_tools(ctx, *, session_provider=None, media_cache=None):
               'parameters': {'type': 'object', 'properties': properties,
                              'required': ['action'], 'additionalProperties': False}}
     ctx.register_tool(name='butler_imessage', toolset='butler', schema=schema,
-                      handler=handle, description=description)
+                      handler=owner.guarded(handle), description=description)

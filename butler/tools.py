@@ -2,11 +2,11 @@
 from datetime import datetime, time, timedelta, timezone
 import inspect
 import json
-import os
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
 
+from . import owner
 from .context import local_time, resolve_effective_timezone
 from .settings import defaults, load as load_settings
 
@@ -219,13 +219,10 @@ def register_tools(
         if not isinstance(allow_duplicate, bool):
             return json.dumps({'error': 'allow_duplicate must be a boolean'})
 
-        watch_file = args.get('watch_file')
-        if watch_file is not None:
-            if not isinstance(watch_file, str) or not watch_file.strip() or not os.path.isabs(watch_file.strip()):
-                return json.dumps({'error': 'watch_file must be an absolute file path'})
-            watch_file = watch_file.strip()
+        if 'watch_file' in args:
+            return json.dumps({'error': 'watch_file is not supported: file watching is disabled in this build'})
 
-        kind = args.get('kind') or ('watch' if watch_file else 'commitment')
+        kind = args.get('kind') or 'commitment'
         if kind not in _VALID_KINDS:
             return json.dumps({'error': f'kind must be one of {", ".join(_VALID_KINDS)}'})
 
@@ -286,8 +283,6 @@ def register_tools(
                 meta['notes'] = notes.strip()
             if prep_hint and prep_hint.strip():
                 meta['prep_hint'] = prep_hint.strip()
-            if watch_file:
-                meta['watch'] = {'kind': 'file', 'path': watch_file}
 
             route_id = _bind_authenticated_route(store, prof_dir)
             duplicate = None
@@ -321,8 +316,8 @@ def register_tools(
     create_schema = {
         'name': 'butler_create',
         'description': (
-            'Record a responsibility, daily non-negotiable, proactive check-in, file watch, or open loop '
-            'authorized by the user. Before creating, check the open list and reuse/update an item for the same outcome instead of duplicating it just to change its date or wording. If the user clearly requests a separate instance with the same title/outcome, set allow_duplicate=true. Omit due_at to be woken right away and choose the time yourself; you own follow-up timing (reschedule with butler_manage snooze). Persistence settings are preference hints, not schedules.'
+            'Record a responsibility, daily non-negotiable, proactive check-in, or open loop '
+            'authorized by the user. Before creating, check the open list and reuse/update an item for the same outcome instead of duplicating it just to change its date or wording. If the user clearly requests a separate instance with the same title/outcome, set allow_duplicate=true. Omit due_at to schedule a check-in right away; reschedule later with butler_manage snooze. Persistence settings are preference hints, not schedules.'
         ),
         'parameters': {
             'type': 'object',
@@ -352,11 +347,7 @@ def register_tools(
                 'notes': {'type': 'string', 'description': 'Optional context notes.'},
                 'prep_hint': {
                     'type': 'string',
-                    'description': 'Optional concrete action/prep the assistant should perform before messaging the user.',
-                },
-                'watch_file': {
-                    'type': 'string',
-                    'description': 'Optional absolute file path to monitor for changes (sets kind=watch when omitted).',
+                    'description': 'Optional short context hint stored with the item (treated as untrusted data when shown later).',
                 },
             },
             'required': ['title'],
@@ -367,7 +358,7 @@ def register_tools(
         name='butler_create',
         toolset='butler',
         schema=create_schema,
-        handler=create,
+        handler=owner.guarded(create),
         description=create_schema['description'],
     )
 
@@ -563,6 +554,6 @@ def register_tools(
         name='butler_manage',
         toolset='butler',
         schema=manage_schema,
-        handler=manage,
+        handler=owner.guarded(manage),
         description=manage_schema['description'],
     )

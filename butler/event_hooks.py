@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .events import Event, EventLedger
+from . import owner
 from .policy import Policy
 from .settings import load as load_settings
 
@@ -139,6 +140,9 @@ class EventHooks:
             if (source.get('platform') != platform or not _valid(platform, chat, user)
                     or not isinstance(thread, str)):
                 return None
+            # Owner-DM gate: other users' DMs never record routes or events.
+            if not owner.owner_matches(platform, source.get('chat_type'), user):
+                return None
             self._maybe_record_admitted_dm_route(platform=platform, source=source, **kwargs)
             if not _valid(text):
                 return None
@@ -160,6 +164,8 @@ class EventHooks:
         return None
 
     def pre_llm_call(self, *, session_id='', platform='', **kwargs):
+        if not owner.owner_turn_allowed():
+            return None
         try:
             ident = self.identity()
             chat, user = ident.get('chat_id'), ident.get('user_id')

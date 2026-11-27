@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
+from . import owner
 from .context import detect_system_timezone, resolve_effective_timezone
 from .notifications import read_hermes_load_state
 from .paths import butler_data_dir
@@ -299,6 +300,6 @@ def register_phone_tools(
         name='butler_phone',
         toolset='butler',
         schema=_PHONE_SCHEMA,
-        handler=handle,
+        handler=owner.guarded(handle),
         description=_PHONE_SCHEMA['description'],
     )

@@ -2,6 +2,7 @@
 import logging
 import threading
 
+from .butler import owner
 from .butler.awareness import register_awareness_and_controls
 from .butler.event_hooks import register_event_hooks
 from .butler.expressions import register_expression_tools
@@ -13,7 +14,7 @@ from .butler.tools import register_tools
 __all__ = ['register', 'get_active_runner']
 
 
-def register(ctx):
+def register(ctx, *, config_loader=None):
     state = {}
     lock = threading.Lock()
 
@@ -53,9 +54,13 @@ def register(ctx):
             runner.close()
 
     register_tools(ctx)
-    register_expression_tools(ctx)
-    register_imessage_tools(ctx)
-    register_phone_tools(ctx)
+    # LiveKit phone, iMessage and expression tools stay unregistered unless the host operator
+    # sets plugins.entries.butler.settings.minimal_tools: false (default true in this build).
+    # butler.voice_worker is never started by the plugin.
+    if not owner.minimal_tools_enabled(config_loader):
+        register_expression_tools(ctx)
+        register_imessage_tools(ctx)
+        register_phone_tools(ctx)
     register_event_hooks(ctx)
     register_awareness_and_controls(ctx, on_bound_turn=start)
     ctx.register_hook('post_gateway_admission', start)

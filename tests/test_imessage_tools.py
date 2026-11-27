@@ -76,7 +76,8 @@ def test_entrypoint_registers_namespaced_tool():
     try:
         spec.loader.exec_module(module)
         ctx = PluginContext()
-        module.register(ctx)
+        module.register(ctx, config_loader=lambda: {
+            'plugins': {'entries': {'butler': {'settings': {'minimal_tools': False}}}}})
         assert 'butler_imessage' in ctx.tools
     finally:
         sys.modules.pop(spec.name, None)

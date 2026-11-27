@@ -103,6 +103,7 @@ class ResponsibilityStore:
         CREATE INDEX IF NOT EXISTS wake_log_ts ON wake_log(timestamp DESC, id DESC);
         ''')
         self._migrate_schema()
+        self._migrate_escalation()
 
     def _migrate_schema(self):
         existing = {
@@ -119,6 +120,190 @@ class ResponsibilityStore:
             self.db.execute('ALTER TABLE pending_wakes ADD COLUMN claim_token TEXT')
         if 'claim_until' not in pending_columns:
             self.db.execute('ALTER TABLE pending_wakes ADD COLUMN claim_until TEXT')
+
+    def _migrate_escalation(self):
+        """Escalation episodes, delivery events, holds, inbox dedupe and pending Discord notes (tick)."""
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS escalation_episodes (
+          id TEXT PRIMARY KEY,
+          local_day TEXT NOT NULL,
+          item_ids TEXT NOT NULL,
+          episode_no INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+          stage TEXT NOT NULL DEFAULT 'discord',
+          started_at TEXT NOT NULL,
+          discord_at TEXT,
+          sms_at TEXT,
+          call_at TEXT,
+          call_id TEXT,
+          ended_at TEXT,
+          end_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS escalation_episodes_status ON escalation_episodes(status, started_at);
+        CREATE TABLE IF NOT EXISTS escalation_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          episode_id TEXT,
+          channel TEXT NOT NULL,
+          at TEXT NOT NULL,
+          ok INTEGER NOT NULL DEFAULT 1,
+          ref TEXT NOT NULL DEFAULT '',
+          detail TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS escalation_events_channel ON escalation_events(channel, at);
+        CREATE TABLE IF NOT EXISTS escalation_holds (
+          item_id TEXT PRIMARY KEY, until TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS inbox_seen (
+          key TEXT PRIMARY KEY, seen_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS discord_notes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          created_at TEXT NOT NULL,
+          text TEXT NOT NULL,
+          sent INTEGER NOT NULL DEFAULT 0
+        );
+        ''')
+
+    # ---- escalation episodes -------------------------------------------------
+
+    @staticmethod
+    def _episode_row(row):
+        if row is None:
+            return None
+        ep = dict(row)
+        ep['item_ids'] = json.loads(ep['item_ids'])
+        for key in ('started_at', 'discord_at', 'sms_at', 'call_at', 'ended_at'):
+            if ep.get(key):
+                ep[key] = datetime.fromisoformat(ep[key])
+        return ep
+
+    def create_episode(self, item_ids, local_day, episode_no, now) -> dict:
+        episode_id = 'ep_' + uuid.uuid4().hex[:12]
+        self.db.execute(
+            "INSERT INTO escalation_episodes(id,local_day,item_ids,episode_no,status,stage,started_at,discord_at) "
+            "VALUES (?,?,?,?, 'open','discord',?,?)",
+            (episode_id, local_day, json.dumps(list(item_ids)), int(episode_no), stamp(now), stamp(now)),
+        )
+        return self.get_episode(episode_id)
+
+    def get_episode(self, episode_id):
+        return self._episode_row(
+            self.db.execute('SELECT * FROM escalation_episodes WHERE id=?', (episode_id,)).fetchone()
+        )
+
+    def list_episodes(self, *, status=None, local_day=None):
+        sql, params = 'SELECT * FROM escalation_episodes', []
+        clauses = []
+        if status:
+            clauses.append('status=?')
+            params.append(status)
+        if local_day:
+            clauses.append('local_day=?')
+            params.append(local_day)
+        if clauses:
+            sql += ' WHERE ' + ' AND '.join(clauses)
+        sql += ' ORDER BY started_at,id'
+        return [self._episode_row(r) for r in self.db.execute(sql, params).fetchall()]
+
+    def update_episode(self, episode_id, **fields) -> bool:
+        allowed = {'stage', 'sms_at', 'call_at', 'call_id'}
+        assignments, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f'unsupported episode field {key}')
+            assignments.append(f'{key}=?')
+            params.append(stamp(value) if key in ('sms_at', 'call_at') and value is not None else value)
+        if not assignments:
+            return False
+        params.append(episode_id)
+        res = self.db.execute(
+            f"UPDATE escalation_episodes SET {', '.join(assignments)} WHERE id=? AND status='open'", params
+        )
+        return res.rowcount == 1
+
+    def close_episode(self, episode_id, reason, now) -> bool:
+        res = self.db.execute(
+            "UPDATE escalation_episodes SET status='closed',ended_at=?,end_reason=? WHERE id=? AND status='open'",
+            (stamp(now), str(reason), episode_id),
+        )
+        return res.rowcount == 1
+
+    def episode_history(self, local_day):
+        """Per-item {item_id: (count, last_ended_at)} for episodes started on local_day."""
+        out = {}
+        for ep in self.list_episodes(local_day=local_day):
+            for item_id in ep['item_ids']:
+                count, last = out.get(item_id, (0, None))
+                ended = ep.get('ended_at')
+                if ep['status'] == 'open':
+                    ended = None
+                out[item_id] = (count + 1, max([d for d in (last, ended) if d is not None], default=None))
+        return out
+
+    def record_escalation_event(self, episode_id, channel, now, *, ok=True, ref='', detail='') -> None:
+        self.db.execute(
+            'INSERT INTO escalation_events(episode_id,channel,at,ok,ref,detail) VALUES (?,?,?,?,?,?)',
+            (episode_id, channel, stamp(now), 1 if ok else 0, str(ref or ''), str(detail or '')[:300]),
+        )
+
+    def count_escalation_events(self, channel, since, *, ok_only=True) -> int:
+        sql = 'SELECT COUNT(*) FROM escalation_events WHERE channel=? AND at>=?'
+        if ok_only:
+            sql += ' AND ok=1'
+        return int(self.db.execute(sql, (channel, stamp(since))).fetchone()[0])
+
+    def last_escalation_event_at(self, channel, *, ok_only=True):
+        sql = 'SELECT at FROM escalation_events WHERE channel=?'
+        if ok_only:
+            sql += ' AND ok=1'
+        row = self.db.execute(sql + ' ORDER BY at DESC, id DESC LIMIT 1', (channel,)).fetchone()
+        return datetime.fromisoformat(row[0]) if row else None
+
+    def latest_escalation(self) -> dict | None:
+        """Latest Butler check-in/escalation event with its episode's item titles."""
+        row = self.db.execute(
+            "SELECT e.at, e.channel, e.episode_id FROM escalation_events e "
+            "WHERE e.channel IN ('discord','sms','call') AND e.ok=1 ORDER BY e.at DESC, e.id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        titles = []
+        ep = self.get_episode(row['episode_id']) if row['episode_id'] else None
+        for item_id in (ep['item_ids'] if ep else []):
+            item = self.get(item_id)
+            if item:
+                titles.append(item['title'])
+        return {'at': row['at'], 'channel': row['channel'], 'titles': titles}
+
+    def set_hold(self, item_id, until) -> None:
+        self.db.execute(
+            'INSERT INTO escalation_holds(item_id,until) VALUES (?,?) '
+            'ON CONFLICT(item_id) DO UPDATE SET until=excluded.until',
+            (item_id, stamp(until)),
+        )
+
+    def active_holds(self, now) -> set:
+        rows = self.db.execute('SELECT item_id FROM escalation_holds WHERE until>?', (stamp(now),)).fetchall()
+        return {r[0] for r in rows}
+
+    def mark_inbox_seen(self, key, now) -> bool:
+        """True when the key was new (first time seen)."""
+        res = self.db.execute(
+            'INSERT OR IGNORE INTO inbox_seen(key,seen_at) VALUES (?,?)', (key, stamp(now))
+        )
+        return res.rowcount == 1
+
+    def add_discord_note(self, text, now) -> None:
+        self.db.execute('INSERT INTO discord_notes(created_at,text) VALUES (?,?)', (stamp(now), text))
+
+    def pending_discord_notes(self):
+        return [dict(r) for r in self.db.execute(
+            'SELECT id,created_at,text FROM discord_notes WHERE sent=0 ORDER BY id'
+        ).fetchall()]
+
+    def mark_notes_sent(self, ids) -> None:
+        for note_id in ids:
+            self.db.execute('UPDATE discord_notes SET sent=1 WHERE id=?', (note_id,))
 
     def close(self):
         self.db.close()
@@ -337,32 +522,81 @@ class ResponsibilityStore:
         )
         return result.rowcount == 1
 
-    def reset_daily_non_negotiables(self, local_date_str: str, morning_due_at: datetime) -> int:
+    @staticmethod
+    def daily_due_at(local_date_str, daily_time, grace_minutes, timezone_name) -> datetime:
+        """Owner-local `daily_time` on the given date plus grace, as an aware UTC datetime (DST-safe)."""
+        zone = ZoneInfo(_normalize_timezone(timezone_name))
+        hour, minute = (int(part) for part in daily_time.split(':'))
+        day = datetime.fromisoformat(local_date_str).date()
+        local_start = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+        return local_start.astimezone(UTC) + timedelta(minutes=int(grace_minutes))
+
+    @staticmethod
+    def _daily_spec(metadata):
+        """(daily_time, grace_minutes) from item metadata, or None."""
+        daily = metadata.get('daily_time') if isinstance(metadata, dict) else None
+        if not isinstance(daily, str) or len(daily) != 5 or daily[2] != ':':
+            return None
+        try:
+            hour, minute = int(daily[:2]), int(daily[3:])
+        except ValueError:
+            return None
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        grace = metadata.get('grace_minutes', 10)
+        if isinstance(grace, bool) or not isinstance(grace, int) or not 0 <= grace <= 1440:
+            grace = 10
+        return daily, grace
+
+    def reset_daily_non_negotiables(self, local_date_str: str, morning_due_at: datetime, timezone_name=None) -> int:
+        """Reopen daily non-negotiables for a new local day.
+
+        Items without ``meta.daily_time`` get `morning_due_at` (upstream behavior). Items with
+        ``meta.daily_time`` get that owner-local time plus ``meta.grace_minutes`` on `local_date_str`;
+        they are also reset when still ``active`` with a due time from an earlier local day.
+        """
         if not isinstance(local_date_str, str) or not local_date_str.strip():
             raise ValueError('local_date_str must be a non-empty string')
         due_stamp = stamp(morning_due_at)
         clean_day = local_date_str.strip()
+        day_start = None
+        if timezone_name:
+            day_start = datetime.fromisoformat(clean_day).replace(tzinfo=ZoneInfo(_normalize_timezone(timezone_name)))
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            result = self.db.execute(
-                """
-                UPDATE responsibilities
-                SET status='active',
-                    stage=-1,
-                    nudge_count=0,
-                    completed_day=NULL,
-                    due_at=?,
-                    claim_token=NULL,
-                    claim_until=NULL,
-                    generation=generation+1
-                WHERE kind='non_negotiable'
-                  AND status IN ('completed', 'submitted', 'queued')
-                  AND (completed_day IS NULL OR completed_day != ?)
-                """,
-                (due_stamp, clean_day),
-            )
+            count = 0
+            rows = self.db.execute(
+                "SELECT id,status,metadata,due_at,timezone,completed_day FROM responsibilities WHERE kind='non_negotiable'"
+            ).fetchall()
+            for row in rows:
+                if row['completed_day'] == clean_day:
+                    continue
+                metadata = json.loads(row['metadata'] or '{}')
+                spec = self._daily_spec(metadata) if timezone_name else None
+                reopen = row['status'] in ('completed', 'submitted', 'queued')
+                if spec is None:
+                    if not reopen:
+                        continue
+                    new_due = due_stamp
+                else:
+                    if not reopen:
+                        stale = (
+                            row['status'] == 'active'
+                            and day_start is not None
+                            and datetime.fromisoformat(row['due_at']) < day_start.astimezone(UTC)
+                        )
+                        if not stale:
+                            continue
+                    new_due = stamp(self.daily_due_at(clean_day, spec[0], spec[1], timezone_name))
+                self.db.execute(
+                    """UPDATE responsibilities SET status='active', stage=-1, nudge_count=0,
+                       completed_day=NULL, due_at=?, claim_token=NULL, claim_until=NULL,
+                       generation=generation+1 WHERE id=?""",
+                    (new_due, row['id']),
+                )
+                count += 1
             self.db.execute('COMMIT')
-            return result.rowcount
+            return count
         except BaseException:
             if self.db.in_transaction:
                 self.db.execute('ROLLBACK')

@@ -89,7 +89,8 @@ def test_entrypoint_registers_declared_tools_and_lifecycle():
     try:
         spec.loader.exec_module(module)
         ctx = Context()
-        module.register(ctx)
+        module.register(ctx, config_loader=lambda: {
+            'plugins': {'entries': {'butler': {'settings': {'minimal_tools': False}}}}})
         assert set(ctx.tools) == {'butler_create', 'butler_manage', 'butler_expression', 'butler_controls', 'butler_imessage', 'butler_phone'}
         assert set(ctx.hooks) == {'post_gateway_admission', 'pre_llm_call', 'post_llm_call'}
         assert len(ctx.hooks['post_gateway_admission']) == 2

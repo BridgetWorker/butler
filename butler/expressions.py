@@ -8,6 +8,8 @@ them. Every such request fails closed without contacting any backend.
 """
 import json
 
+from . import owner
+
 EFFECTS_UNAVAILABLE = ('iMessage effects are unavailable: Hermes has no public plugin route for them yet '
                        '(pending a send_effect verb on ctx.platform_actions, NousResearch/hermes-agent#154299). Send the text as a normal reply.')
 
@@ -97,4 +99,4 @@ def register_expression_tools(ctx, session_provider=None):
                   'text': {'type': 'string'}, 'effect': {'type': 'string'}},
                   'required': ['action'], 'additionalProperties': False}}
     ctx.register_tool(name='butler_expression', toolset='butler', schema=schema,
-                      handler=handle, description=description)
+                      handler=owner.guarded(handle), description=description)

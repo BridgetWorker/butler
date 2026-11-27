@@ -41,9 +41,13 @@ def test_controls_schema_constrains_model_mutable_settings():
     schema = ctx.tools['butler_controls']['schema']['properties']['settings']
     assert schema['additionalProperties'] is False
     assert set(schema['properties']) == set(_MODEL_MUTABLE_KEYS)
+    assert set(_MODEL_MUTABLE_KEYS) == {'tone', 'persistence', 'displayName', 'addressAs', 'paused'}
     assert {'activityEnabled', 'notificationsEnabled', 'maxUnanswered', 'minWakeGapMinutes'}.isdisjoint(schema['properties'])
-    assert schema['properties']['quietEnabled']['type'] == 'boolean'
-    assert [choice['type'] for choice in schema['properties']['dailyLimit']['anyOf']] == ['integer', 'null']
+    assert schema['properties']['paused']['type'] == 'boolean'
+    assert schema['properties']['tone']['enum'] == ['Gentle', 'Supportive', 'Balanced', 'Direct', 'Strict']
+    top = ctx.tools['butler_controls']['schema']['properties']
+    assert top['action']['enum'] == ['status', 'detect_timezone', 'update']
+    assert 'use_ip' not in top and 'preset' not in top
 
 
 def test_timezone_detection_and_precedence(tmp_path):
@@ -120,7 +124,7 @@ def test_session_lifetime_summary_and_context_injection(tmp_path):
     assert "elapsed since user's previous message 2h" in ctx_text
     assert 'elapsed since your last reply 1h 1m' in ctx_text
     assert 'quiet_hours=inactive (window 22:00–07:00)' in ctx_text
-    assert 'warnings_muted=True' in ctx_text
+    assert 'warnings_muted' not in ctx_text and 'butler_controls' not in ctx_text
 
     # Subagent turns must be skipped cleanly
     assert hooks.pre_llm_call(conversation_history=history, parent_session_id='parent-123') is None
@@ -174,14 +178,13 @@ def test_hermes_load_controls_patch_and_tool_privacy_boundary(tmp_path):
     )
     handler = ctx.tools['butler_controls']['handler']
 
-    # Timezone detection onboarding (OS only vs IP)
+    # Timezone detection reports the local OS zone only; the IP lookup path is gone
     det_local = json.loads(handler({'action': 'detect_timezone'}))
     assert det_local['ok'] is True
     assert det_local['detected_system_timezone'] == 'America/Chicago'
-    assert det_local['detected_ip_timezone'] == ''
-
+    assert 'detected_ip_timezone' not in det_local
     det_ip = json.loads(handler({'action': 'detect_timezone', 'use_ip': True}))
-    assert det_ip['detected_ip_timezone'] == 'America/Chicago'
+    assert det_ip['ok'] is False and det_ip['error'] == 'use_ip_removed'
 
     # Privacy gate: model cannot enable activityEnabled or notificationsEnabled
     denied = json.loads(handler({'action': 'update', 'settings': {'activityEnabled': True}}))
@@ -189,10 +192,19 @@ def test_hermes_load_controls_patch_and_tool_privacy_boundary(tmp_path):
     assert 'activityEnabled' in denied['error']
     assert load(tmp_path)['activityEnabled'] is False
 
-    # Apply quiet_human preset -> writes profile AND syncs Hermes config
-    applied = json.loads(handler({'action': 'apply_preset', 'preset': 'quiet_human'}))
-    assert applied['ok'] is True
-    assert applied['hermes_sync']['applied'] is True
+    # apply_preset no longer exists for the model and never touches Hermes config
+    assert json.loads(handler({'action': 'apply_preset', 'preset': 'quiet_human'}))['ok'] is False
+    assert saved_calls == []
+
+    # A permitted model update never syncs Hermes config either
+    upd = json.loads(handler({'action': 'update', 'settings': {'tone': 'Direct'}}))
+    assert upd['ok'] is True and 'hermes_sync' not in upd
+    assert saved_calls == []
+
+    # Simulate the owner enabling sync and the quiet_human posture through owner paths, then apply it
+    owner_saved = save(tmp_path, quiet_human_preset(load(tmp_path)))
+    assert owner_saved['applySystemControls'] is True
+    assert apply_system_controls_to_hermes(owner_saved, config_loader=fake_loader, config_saver=fake_saver)['applied'] is True
     assert len(saved_calls) == 1
     _, preserve, merge_existing = saved_calls[0]
     assert merge_existing is True
@@ -215,7 +227,7 @@ def test_hermes_load_controls_patch_and_tool_privacy_boundary(tmp_path):
     st = json.loads(handler({'action': 'status'}))
     assert st['ok'] is True
     assert st['effective_timezone'] == 'America/Chicago'
-    assert st['hermes_live_config']['suppress_warning_notifications'] is True
+    assert 'hermes_live_config' not in st and 'phone' not in st
 
     # Legacy 9-key profile JSON still loads cleanly via migration
     legacy_dir = tmp_path / 'legacy'
@@ -240,7 +252,7 @@ def test_hermes_load_controls_patch_and_tool_privacy_boundary(tmp_path):
     assert res['applied'] is True
 
 
-def test_phone_awareness_context_injection_masks_numbers(tmp_path):
+def test_context_never_includes_owner_phone_or_phone_block(tmp_path):
     from butler.phone import PhoneStore
 
     now = datetime(2026, 11, 11, 15, 0, 0, tzinfo=timezone.utc)
@@ -253,7 +265,7 @@ def test_phone_awareness_context_injection_masks_numbers(tmp_path):
     )
     save(tmp_path, cfg)
     pstore = PhoneStore(tmp_path)
-    plan = pstore.draft_plan(
+    pstore.draft_plan(
         to_number='+14155550199',
         recipient_label='Dentist Office',
         objective='Reschedule cleaning to Friday morning',
@@ -273,8 +285,6 @@ def test_phone_awareness_context_injection_masks_numbers(tmp_path):
     )
     assert injected is not None
     text = injected['context']
-    assert '[Butler Phone Calling]' in text
-    assert plan['plan_id'] in text
-    assert 'Dentist Office' in text
-    assert '+14155550199' not in text
-    assert '+14155550123' not in text
+    assert '[Butler Phone Calling]' not in text
+    for needle in ('+14155550199', '+14155550123', '4155550123', '0123', 'Dentist Office'):
+        assert needle not in text
