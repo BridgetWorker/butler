@@ -53,7 +53,7 @@ def _bullets(lines) -> list[str]:
 
 
 def render_brief(parsed, refs: dict, *, tz: str, now: datetime, address_as: str = '', weather: str = '',
-                 headlines=(), unreachable=(), limit: int = BRIEF_LIMIT) -> str:
+                 headlines=(), unreachable=(), quiet_note: str = '', limit: int = BRIEF_LIMIT) -> str:
     """Brief text, at most `limit` chars. Empty sections are omitted. Greeting and weather are written by code."""
     sections = {
         'needs_you': [_line(l, refs, tz) for l in parsed.sections.get('needs_you', [])],
@@ -68,11 +68,14 @@ def render_brief(parsed, refs: dict, *, tz: str, now: datetime, address_as: str 
     if weather_line:
         head.append(weather_line)
     tail = unreachable_line(unreachable)
+    note = clean_text(quiet_note, 80) if quiet_note and not any(sections.values()) else ''
     titles = (('needs_you', '**Needs you today**'), ('heads_up', '**Heads up**'), ('also', '**Also**'),
               ('offers', '**Want me to...**'), ('headlines', '**Headlines**'))
 
     def build() -> str:
         blocks = ['\n'.join(head)]
+        if note:
+            blocks.append(note)
         for key, title in titles:
             if sections[key]:
                 blocks.append('\n'.join([title, *_bullets(sections[key])]))

@@ -11,24 +11,25 @@ DEFAULT_SKIP = ('tick.lock', 'brief.lock', 'sweep.lock')
 
 
 def clone_data_dir(src, dst, skip=DEFAULT_SKIP) -> None:
-    """Copy files of `src` into `dst`. SQLite files go through the backup API (consistent, WAL-safe)."""
+    """Copy files of `src` into `dst` without opening or writing anything in `src`.
+
+    SQLite databases are copied byte for byte together with their write-ahead log, then merged in the copy, so the
+    clone sees committed state and the live files (including -wal and -shm) are never touched.
+    """
     src, dst = Path(src), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
     if not src.is_dir():
         return
     for entry in src.iterdir():
-        if not entry.is_file() or entry.name in skip or entry.name.endswith(('-wal', '-shm')):
+        if not entry.is_file() or entry.name in skip or entry.name.endswith('-shm'):
             continue
-        target = dst / entry.name
-        if entry.suffix == '.sqlite3':
-            try:
-                with closing(sqlite3.connect(f'file:{entry}?mode=ro', uri=True, timeout=30)) as source, \
-                        closing(sqlite3.connect(target)) as dest:
-                    source.backup(dest)
-                continue
-            except sqlite3.Error:
-                target.unlink(missing_ok=True)
-        shutil.copy2(entry, target)
+        shutil.copy2(entry, dst / entry.name)
+    for db_file in dst.glob('*.sqlite3'):
+        try:
+            with closing(sqlite3.connect(db_file, timeout=30)) as db:
+                db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except sqlite3.Error:
+            pass
 
 
 def acquire_lock(data_dir, name: str):
