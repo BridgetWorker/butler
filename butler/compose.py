@@ -74,6 +74,32 @@ def clean_text(text, limit: int) -> str:
     return out
 
 
+def clean_block(text, limit: int) -> str:
+    """Multi-line variant of clean_text: strips emoji and dashes per line, keeps line breaks (at most one blank line)."""
+    lines = []
+    for raw in str(text if text is not None else '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        line = _SPACE_RE.sub(' ', _DASH_RE.sub(' - ', _EMOJI_RE.sub('', raw))).strip()
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    out = '\n'.join(lines).strip()
+    if len(out) > limit:
+        cut = out[: max(1, limit - 3)]
+        out = (cut.rsplit(' ', 1)[0] if ' ' in cut else cut).rstrip(' ,;:-\n') + '...'
+    return out
+
+
+# Self-referential phrasing only. Words such as AI, Claude, Anthropic, OpenAI or GPT are fine on their own: real
+# mail and reminders mention "Google AI Pro" and Anthropic products.
+_MODEL_MENTION_RE = re.compile(
+    r"\b(?:as an ai|i am an ai|i['\u2019]m an ai|ai assistant|as a language model|large language model|"
+    r"language model|as a model)\b", re.IGNORECASE)
+
+
+def mentions_model(text) -> bool:
+    """True when the text talks about itself as an AI or language model (such lines are dropped from messages)."""
+    return bool(_MODEL_MENTION_RE.search(str(text if text is not None else '')))
+
+
 def discord_safe(text: str) -> str:
     """Break @everyone/@here/user mentions so a stored or inbound string can never ping."""
     return _MENTION_RE.sub(lambda m: m.group(0)[0] + '\u200b' + m.group(0)[1:], text)
