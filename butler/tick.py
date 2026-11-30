@@ -604,6 +604,12 @@ class Tick:
             out.append(item)
         return out
 
+    @staticmethod
+    def _is_first_scheduled_cue(item: dict, history: dict) -> bool:
+        return (item.get('kind') == 'non_negotiable'
+                and ResponsibilityStore._daily_spec(item.get('metadata') or {}) is not None
+                and history.get(item['id'], (0, None))[0] == 0)
+
     def _maybe_start_episode(self, store, candidates: list[dict]) -> str:
         if not candidates:
             return ''
@@ -642,12 +648,19 @@ class Tick:
         if not self._budget_ok():
             self.log('check-in deferred: tick time budget used up')
             return ''
-        try:
-            decision = self.composer.triage(views, local_time=self._local_clock(), tone=s['tone'],
-                                            persistence=s['persistence'], context=context)
-        except ComposerError as exc:
-            self.log(f'triage failed ({exc}); defaulting to nudge')
+        history = store.episode_history(self._local_day())
+        if any(self._is_first_scheduled_cue(it, history) for it in candidates):
+            # A scheduled non-negotiable always cues on its first episode of the day; triage would
+            # otherwise skip or snooze it right after the owner was active. Later episodes still triage.
             decision = {'action': 'nudge'}
+            self.log('triage bypassed: first scheduled non-negotiable cue today')
+        else:
+            try:
+                decision = self.composer.triage(views, local_time=self._local_clock(), tone=s['tone'],
+                                                persistence=s['persistence'], context=context)
+            except ComposerError as exc:
+                self.log(f'triage failed ({exc}); defaulting to nudge')
+                decision = {'action': 'nudge'}
         if decision['action'] == 'skip':
             hold = now + timedelta(minutes=max(gap, MIN_SKIP_HOLD_MINUTES))
             for item in candidates:
@@ -673,7 +686,6 @@ class Tick:
             self.log(f'writer failed ({exc}); using template')
             text = compose.template_discord(candidates, address)
         text = clean_text(text, compose.DISCORD_LIMIT) or compose.template_discord(candidates, address)
-        history = store.episode_history(self._local_day())
         episode_no = 1 + max(history.get(item['id'], (0, None))[0] for item in candidates)
         episode = store.create_episode([it['id'] for it in candidates], self._local_day(), episode_no, now)
         store.record_escalation_event(episode['id'], 'discord', now, ok=True, detail=f'{len(candidates)} item(s)')
