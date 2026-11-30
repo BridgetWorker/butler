@@ -1,5 +1,5 @@
 name: butler
-version: 0.5.0+scarlett.1
+version: 0.6.0+scarlett.1
 description: "Butler — the proactive personal assistant for Hermes Agent. Messages you first, tracks commitments and daily non-negotiables, follows up on timing the model chooses itself (no fixed cadence), with live local-time awareness and privacy-first guardrails."
 author: Butler contributors
 kind: standalone
@@ -29,6 +29,10 @@ config_schema:
     type: dict
     default: {}
     description: "Claude Code composer for check-ins: claude_bin, triage_model (haiku), writer_model (sonnet), workdir."
+  duet:
+    type: dict
+    default: {}
+    description: "Duet sources: mail (himalaya, accounts), calendar (Home Assistant), kanboard, gmail command, news feeds. Missing sections disable that feature."
 provides_tools:
   - butler_create
   - butler_manage

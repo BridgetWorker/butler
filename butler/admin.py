@@ -17,6 +17,7 @@ from .phone import PhoneSafetyError, PhoneStore, check_number_allowed, mask_phon
 from .policy import Policy
 from .settings import defaults, load as load_settings, save as save_settings
 from .store import ResponsibilityStore
+from . import brief as brief_module, sweep as sweep_module
 from .tick import resolve_data_dir, run_once
 
 UTC = timezone.utc
@@ -58,6 +59,11 @@ def cmd_paths(args, data_dir) -> int:
         'tick_log': str(data_dir / 'tick.log'),
         'tick_lock': str(data_dir / 'tick.lock'),
         'phone_db': str(data_dir / 'phone.sqlite3'),
+        'duet_db': str(data_dir / 'duet.sqlite3'),
+        'brief_lock': str(data_dir / 'brief.lock'),
+        'sweep_lock': str(data_dir / 'sweep.lock'),
+        'brief_log': str(data_dir / 'brief.log'),
+        'sweep_log': str(data_dir / 'sweep.log'),
     }, indent=2))
     return 0
 
@@ -217,6 +223,26 @@ def cmd_tick(args, data_dir) -> int:
     return 0
 
 
+def _cmd_duet(module, name, args, data_dir) -> int:
+    output = module.run_once(data_dir, dry_run=args.dry_run, preview=args.preview)
+    if output is None:
+        print(f'another {name} is running', file=sys.stderr)
+        return 0
+    if output:
+        print(output)
+    elif args.dry_run:
+        print('PLAN: nothing to do')
+    return 0
+
+
+def cmd_brief(args, data_dir) -> int:
+    return _cmd_duet(brief_module, 'brief', args, data_dir)
+
+
+def cmd_sweep(args, data_dir) -> int:
+    return _cmd_duet(sweep_module, 'sweep', args, data_dir)
+
+
 def cmd_stop_calls(args, data_dir) -> int:
     PhoneStore(data_dir).set_phone_stopped(True, reason='stopped by owner via admin CLI')
     print('calls stopped (phone_stopped latched)')
@@ -275,6 +301,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser('tick')
     p.add_argument('--dry-run', action='store_true')
     p.set_defaults(func=cmd_tick)
+    for name, func in (('brief', cmd_brief), ('sweep', cmd_sweep)):
+        p = sub.add_parser(name)
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument('--dry-run', action='store_true')
+        mode.add_argument('--preview', action='store_true')
+        p.set_defaults(func=func)
     sub.add_parser('stop-calls').set_defaults(func=cmd_stop_calls)
     sub.add_parser('resume-calls').set_defaults(func=cmd_resume_calls)
     p = sub.add_parser('inbox-append')

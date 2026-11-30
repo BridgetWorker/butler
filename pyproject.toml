@@ -1,6 +1,6 @@
 [project]
 name = "hermes-butler"
-version = "0.5.0+scarlett.1"
+version = "0.6.0+scarlett.1"
 description = "Proactive assistant controls for Hermes Agent: live local-time & session-lifetime awareness, system notification/load controls, durable responsibilities, and privacy-first guardrails."
 readme = "README.md"
 requires-python = ">=3.11"

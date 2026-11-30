@@ -1,4 +1,4 @@
-> **Scarlett build (`0.5.0+scarlett.1`):** this fork adds an owner-DM gate, an owner-only settings boundary and an external cron "tick" that composes check-ins with Claude Code and escalates by SMS and phone. See [`docs/scarlett-build.md`](docs/scarlett-build.md); parts of the text below describe upstream behavior that this build changes.
+> **Scarlett build (`0.6.0+scarlett.1`):** this fork adds an owner-DM gate, an owner-only settings boundary and an external cron "tick" that composes check-ins with Claude Code and escalates by SMS and phone. It also has a Duet mode (morning brief and check-in sweeps); see the Duet section of [`docs/scarlett-build.md`](docs/scarlett-build.md); parts of the text below describe upstream behavior that this build changes.
 
 <div align="center">
 

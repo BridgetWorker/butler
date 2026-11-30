@@ -147,3 +147,39 @@ def test_cron_wrapper_template_runs_tick_main(tmp_path):
                           capture_output=True, text=True, timeout=60, cwd=str(tmp_path))
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == ''
+
+
+def test_paths_lists_duet_files(tmp_path, capsys):
+    assert run(tmp_path, 'paths') == 0
+    out = json.loads(capsys.readouterr().out)
+    for key, name in (('duet_db', 'duet.sqlite3'), ('brief_lock', 'brief.lock'), ('sweep_lock', 'sweep.lock'),
+                      ('brief_log', 'brief.log'), ('sweep_log', 'sweep.log')):
+        assert out[key] == str(tmp_path / name)
+
+
+@pytest.mark.parametrize('command', ['brief', 'sweep'])
+def test_duet_dry_run_via_admin_makes_no_changes(tmp_path, capsys, command):
+    assert run(tmp_path, command, '--dry-run') == 0
+    out = capsys.readouterr().out
+    assert out.startswith('PLAN:')
+    assert not (tmp_path / 'duet.sqlite3').exists() and not (tmp_path / f'{command}.log').exists()
+
+
+@pytest.mark.parametrize('command', ['brief', 'sweep'])
+def test_duet_preview_and_dry_run_are_exclusive(tmp_path, command):
+    with pytest.raises(SystemExit) as exc:
+        run(tmp_path, command, '--dry-run', '--preview')
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize('command', ['brief', 'sweep'])
+def test_duet_busy_lock_reports_and_exits_zero(tmp_path, capsys, monkeypatch, command):
+    monkeypatch.setattr(getattr(admin, f'{command}_module'), 'run_once', lambda *a, **k: None)
+    assert run(tmp_path, command) == 0
+    assert 'another' in capsys.readouterr().err
+
+
+def test_duet_output_is_printed(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(admin.sweep_module, 'run_once', lambda *a, **k: 'Hello from sweep')
+    assert run(tmp_path, 'sweep', '--preview') == 0
+    assert capsys.readouterr().out == 'Hello from sweep\n'

@@ -1,4 +1,4 @@
-# Scarlett build of Butler (`0.5.0+scarlett.1`)
+# Scarlett build of Butler (`0.6.0+scarlett.1`)
 
 This fork of [haykguy/butler](https://github.com/haykguy/butler) (based on upstream commit `018a484`, plugin `v0.5.0`)
 keeps the plugin shape but changes who is allowed to talk to it, what the model may change, and how check-ins are
@@ -250,7 +250,136 @@ Run it from the plugin directory (or with it on `PYTHONPATH`) as the same user a
    Use `--interpreter` if the script must run under a specific Python. The tick needs only the standard library (PyYAML is used only
    to read `config.yaml` when `hermes_cli` is not importable).
 
-## 7. Known limitations
+## 7. Duet mode: morning brief and check-in sweeps
+
+Duet adds two more no-agent cron entry points next to the tick. Both are deterministic first (sources are read by code),
+then Claude Code composes (Haiku triages, Sonnet writes), and code adds citations, redaction and style. Nothing here
+sends mail, changes mail state or writes to Kanboard. Drafts and tasks are not part of this build yet.
+
+### Entry points
+
+```
+python -m butler.brief [--data-dir DIR] [--dry-run | --preview]
+python -m butler.sweep [--data-dir DIR] [--dry-run | --preview]
+python -m butler.admin brief|sweep [--dry-run | --preview]
+```
+
+* `--dry-run` gathers read-only, reads no mail previews, calls no model, and prints `PLAN:` lines. `--preview` also reads
+  previews and calls Claude and prints the message. Both run on a throwaway copy of the data dir, so the live sqlite
+  files, logs and locks' contents are never written.
+* Exit code 0 for every handled outcome (silent, busy, offline, nothing new), 1 for a real crash (one stderr line, the
+  exception type in `brief.log` or `sweep.log`), 2 for bad arguments.
+* Each uses its own non-blocking `flock` (`brief.lock`, `sweep.lock`). A sweep also stays silent while `brief.lock` is held.
+* Time budgets: brief 300 s, sweep 240 s. Once spent, no new source call, Claude call or send starts.
+* Commit before print: the job row and the reported observations are committed in one transaction before the text is
+  printed, so a crash loses a message but never repeats one.
+
+### Morning brief
+
+Runs when `briefEnabled`, not `paused`, `notificationsEnabled` and outside quiet hours, local time is from `briefTime` until
+`briefCatchupUntil`, and today's brief was not delivered. Before composing it probes TCP 443 to api.anthropic.com and
+discord.com (5 s each); offline means a silent exit with no state, so the next 15 minute run retries. If Claude fails, a
+deterministic brief is delivered instead.
+
+Layout (Discord markdown, at most 1,900 characters, no tables, no emoji, 24-hour times, no double hyphens, no em or en dashes):
+greeting with `addressAs` and the date, a weather line such as `Weather: 18°C, cloudy. High 22, low 11, 30% rain.`,
+**Needs you today** (up to 3), **Heads up** (up to 4), **Also** (up to 5), **Want me to...** (up to 3) and an optional
+**Headlines** section. Empty sections are omitted. Today's all-day calendar events, for example birthdays, are included as
+observations. A source that could not be read is named once at the end: `(couldn't reach Kanboard)`.
+
+### Check-in sweeps
+
+Slots are `sweepWindowStart + k * sweepIntervalMinutes` up to `sweepWindowEnd` (07:00, 09:00, ..., 23:00 by default), built
+with zoneinfo so they are right on DST days. A slot is open for 60 minutes and runs at most once (persisted). A sweep waits,
+writing no state so a later run in the same slot retries, while: paused, notifications off, quiet hours, today's brief is
+pending inside its catch-up window, a Butler tick check-in went out in the last 10 minutes, the host is offline, or
+`sweepDailyLimit` messages were already sent today.
+
+With nothing new there is no model call and no output. Deterministic catches skip triage: new mail from a VIP, calendar
+events starting within 3 hours (all-day events excluded) and overlapping events starting within 12 hours; later overlaps
+are queued for the brief. Everything else goes through Haiku triage (`now`, `brief` or `ignore`, plus `needs_reply`).
+After 21:00 local, `now` becomes `brief` unless urgent. Sonnet writes at most 4 items and 2 offers in at most 900
+characters; items over that wait for the next slot. An observation is never mentioned twice in one local day, and an
+unreachable source is mentioned at most once per local day.
+
+### Preference settings (Butler settings JSON)
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `vipSenders`, `ignoreSenders` | `[]` | Emails or domains (subdomains match), lowercased, at most 100 entries. **model** |
+| `topics` | `[]` | Free text boosts, at most 100 entries. **model** |
+| `calendars` | `[]` | Home Assistant `calendar.*` entity ids, at most 30. Owner-only. |
+| `weatherEntity` | `""` | A `weather.*` entity id. Owner-only. |
+| `briefEnabled`, `briefTime` | `false`, `06:30` | **model** |
+| `briefCatchupUntil` | `11:00` | Must be later than `briefTime`. Owner-only. |
+| `sweepEnabled`, `sweepIntervalMinutes` | `false`, `120` (60-480) | **model** |
+| `sweepWindowStart`, `sweepWindowEnd` | `07:00`, `23:00` | Start before end. **model** |
+| `sweepDailyLimit` | `6` (0-24) | Owner-only. |
+| `followupAfterDays` | `3` (1-14) | **model** |
+| `followupMaxAgeDays` | `14` (2-60) | Must exceed `followupAfterDays`. Owner-only. |
+
+`butler_controls update` accepts a `list_changes` argument to add or remove single entries of the three list keys, for
+example `{"vipSenders": {"add": ["jane@example.com"], "remove": []}}`.
+
+### Host config (`plugins.entries.butler.settings.duet`)
+
+```yaml
+duet:
+  mail:
+    himalaya_bin: /root/.local/bin/himalaya     # absolute path, required
+    page_size: 30
+    accounts:
+      - {name: lenleyemail, label: Lenley, address: contact@example.com}
+  calendar: {env_file: /root/.hermes/.env, url_var: HASS_URL, token_var: HASS_TOKEN, labels: {calendar.family: Family}}
+  kanboard:
+    url: http://kanboard.example/jsonrpc.php
+    token_file: /root/.hermes/secrets/kanboard_api_token
+    read_project_ids: [34, 35, 36]
+    owner_user_id: 1
+  gmail: {command: []}          # optional argv, empty disables
+  news: {feeds: ["https://example.com/rss"], max: 3}   # optional, brief only
+```
+
+Missing or invalid sections disable only that feature. An account named `bridget` (the assistant's own inbox) is always
+rejected. Secrets are read from the env file and token file at call time and never logged or shown to the model.
+
+* Mail uses himalaya only through `envelope list` and `message read --preview` (a structural whitelist; reading without
+  `--preview` would mark mail as seen). Unread mail from the last 72 hours is considered; at most 25 candidates and 10
+  previews (15 in the brief) of 1,500 characters go to the model, always inside untrusted fences.
+* Quiet threads: mail Scarlett sent between `followupAfterDays` and `followupMaxAgeDays` ago to a human with no later reply,
+  at most 5 new suggestions per run, each sent message suggested once.
+* Calendar and weather use Home Assistant (`/api/calendars/<entity>`, `/api/states/<weather>` and the `get_forecasts` service).
+  The forecast response shape is parsed defensively; if it is unknown only the current conditions are shown.
+* Kanboard is read-only: open tasks owned by `owner_user_id` that are overdue, due today or due tomorrow. Requests send
+  `User-Agent: curl/8.5.0`. The first failure (522, 403, timeout) marks Kanboard down for the rest of the run.
+* Gmail contract: argv run with JSON on stdin `{"since_hours": 48, "max": 30}`, timeout 45 s, answering
+  `{"ok": true, "messages": [{"id","from_name","from_addr","subject","date","snippet","unread"}]}`.
+* News: RSS or Atom, 10 s timeout, responses capped at 1 MB, DTDs rejected. The newest titles across feeds are de-duplicated,
+  cleaned and capped at 120 characters, then listed as code-only **Headlines** with no model and no links.
+
+State lives in `duet.sqlite3` (observations, job runs, small meta values). Observations older than 30 days are purged
+(quiet threads 65 days, job runs 60 days).
+
+### Cron registration
+
+```
+cp scripts/butler_brief_cron.py scripts/butler_sweep_cron.py ~/.hermes/scripts/
+hermes cron create --name butler-brief --no-agent --script butler_brief_cron.py \
+  --interpreter /usr/bin/python3 --timezone America/Chicago --no-wrap-response \
+  --deliver discord:<your DM channel id> "*/15 6-10 * * *"
+hermes cron create --name butler-sweep --no-agent --script butler_sweep_cron.py \
+  --interpreter /usr/bin/python3 --timezone America/Chicago --no-wrap-response \
+  --deliver discord:<your DM channel id> "*/30 * * * *"
+```
+
+Use `--no-wrap-response` on the tick job too, so Hermes does not prepend a header to the delivered text.
+
+### Tick change
+
+The first episode of the local day for a `non_negotiable` item with `daily_time` skips Haiku triage and nudges. Every policy
+gate still applies and later episodes keep triage.
+
+## 8. Known limitations
 
 * Not exercised against a real Hermes gateway, Discord, Claude Code, Google Fi gateway or TextNow rig; tests mock every subprocess,
   clock and network call. The exact `HERMES_SESSION_*` values a Discord DM binds on Hermes 0.23.4 were taken from the public
