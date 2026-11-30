@@ -15,14 +15,21 @@ from .context import (
 from .notifications import read_hermes_load_state
 from .policy import Policy
 from .followup import VISIBLE_WAKE_MARKER, WAKE_MARKER
-from .settings import defaults, load, save
+from .settings import (
+    DUET_INT_RANGES, DUET_LIST_KEYS, DUET_LIST_MAX_CHARS, DUET_LIST_MAX_ENTRIES, DUET_TIME_KEYS,
+    defaults, load, normalize_list_entry, save,
+)
 
 log = logging.getLogger(__name__)
 
 # Safety boundary: the model may only change a short allowlist of style/pause settings.
 # Everything else (capture/wake switches, limits, quiet hours, timezone, system-control sync,
 # phone/SMS/call escalation, delivery mode) is owner-only: dashboard API or admin CLI.
-_MODEL_MUTABLE_KEYS = frozenset({'tone', 'persistence', 'displayName', 'addressAs', 'paused'})
+_MODEL_MUTABLE_KEYS = frozenset({
+    'tone', 'persistence', 'displayName', 'addressAs', 'paused',
+    'vipSenders', 'ignoreSenders', 'topics', 'briefEnabled', 'briefTime', 'sweepEnabled',
+    'sweepIntervalMinutes', 'sweepWindowStart', 'sweepWindowEnd', 'followupAfterDays',
+})
 _PRIVACY_GATED_KEYS = frozenset(set(defaults()) - _MODEL_MUTABLE_KEYS)
 
 
@@ -46,6 +53,14 @@ def _setting_value_schema(key, value):
         return {'type': 'string', 'enum': enums[key]}
     if key in ('quietStart', 'quietEnd'):
         return {'type': 'string', 'pattern': r'^(?:|(?:[01][0-9]|2[0-3]):[0-5][0-9])$'}
+    if key in DUET_LIST_KEYS:
+        return {'type': 'array', 'maxItems': DUET_LIST_MAX_ENTRIES,
+                'items': {'type': 'string', 'maxLength': DUET_LIST_MAX_CHARS}}
+    if key in DUET_TIME_KEYS:
+        return {'type': 'string', 'pattern': r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'}
+    if key in DUET_INT_RANGES:
+        lo, hi = DUET_INT_RANGES[key]
+        return {'type': 'integer', 'minimum': lo, 'maximum': hi}
     if key == 'timezone':
         return {'type': 'string', 'maxLength': 128}
     if isinstance(value, bool):
@@ -63,13 +78,31 @@ _SETTINGS_SCHEMA_PROPERTIES = {
     if key in _MODEL_MUTABLE_KEYS
 }
 
+_LIST_CHANGES_SCHEMA = {
+    'type': 'object',
+    'description': 'For update: add or remove single entries of vipSenders, ignoreSenders or topics without replacing the list.',
+    'properties': {
+        key: {
+            'type': 'object',
+            'properties': {
+                'add': {'type': 'array', 'maxItems': 20, 'items': {'type': 'string', 'maxLength': DUET_LIST_MAX_CHARS}},
+                'remove': {'type': 'array', 'maxItems': 20, 'items': {'type': 'string', 'maxLength': DUET_LIST_MAX_CHARS}},
+            },
+            'additionalProperties': False,
+        }
+        for key in DUET_LIST_KEYS
+    },
+    'additionalProperties': False,
+    'minProperties': 1,
+}
+
 _CONTROLS_SCHEMA = {
     'type': 'object',
     'properties': {
         'action': {
             'type': 'string',
             'enum': ['status', 'detect_timezone', 'update'],
-            'description': 'status reads active time, cadence and quota; detect_timezone reports the local OS IANA timezone; update changes tone, persistence, displayName, addressAs or paused (all other settings are owner-only).',
+            'description': 'status reads active time, cadence and quota; detect_timezone reports the local OS IANA timezone; update changes tone, persistence, displayName, addressAs, paused and the brief, check-in and sender preference settings (all other settings are owner-only).',
         },
         'settings': {
             'type': 'object',
@@ -78,10 +111,30 @@ _CONTROLS_SCHEMA = {
             'additionalProperties': False,
             'minProperties': 1,
         },
+        'list_changes': _LIST_CHANGES_SCHEMA,
     },
     'required': ['action'],
     'additionalProperties': False,
 }
+
+
+def _apply_list_changes(candidate: dict, changes) -> dict:
+    """New lists for `list_changes` ({key: {add, remove}}); raises ValueError on bad input."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError('list_changes must be a non-empty object')
+    out = {}
+    for key, spec in changes.items():
+        if key not in DUET_LIST_KEYS:
+            raise ValueError(f'list_changes supports only: {", ".join(DUET_LIST_KEYS)}')
+        if not isinstance(spec, dict) or set(spec) - {'add', 'remove'}:
+            raise ValueError(f'list_changes.{key} takes add and remove lists')
+        add, remove = spec.get('add', []), spec.get('remove', [])
+        if not isinstance(add, list) or not isinstance(remove, list):
+            raise ValueError(f'list_changes.{key} add and remove must be lists')
+        gone = {normalize_list_entry(key, v) for v in remove}
+        kept = [v for v in candidate[key] if v not in gone]
+        out[key] = kept + [normalize_list_entry(key, v) for v in add]
+    return out
 
 
 class _NoopRouteRegistry:
@@ -429,8 +482,11 @@ def register_awareness_and_controls(
 
             if action == 'update':
                 patch = args.get('settings')
-                if not isinstance(patch, dict) or not patch:
-                    return json.dumps({'ok': False, 'error': 'settings must be a non-empty object'})
+                changes = args.get('list_changes')
+                if patch is None and changes is not None:
+                    patch = {}
+                if not isinstance(patch, dict) or (not patch and not changes):
+                    return json.dumps({'ok': False, 'error': 'settings or list_changes must be a non-empty object'})
                 forbidden = sorted(set(patch) - _MODEL_MUTABLE_KEYS)
                 if forbidden:
                     return json.dumps({
@@ -439,6 +495,8 @@ def register_awareness_and_controls(
                     })
                 candidate = dict(current)
                 candidate.update(patch)
+                if changes is not None:
+                    candidate.update(_apply_list_changes(candidate, changes))
                 saved = save(prof_dir, candidate)
                 return json.dumps({'ok': True, 'settings': model_visible_settings(saved)})
 
@@ -453,7 +511,8 @@ def register_awareness_and_controls(
         handler=owner.guarded(controls),
         description=(
             'Inspect Butler time awareness and check-in cadence/quota, or update tone, persistence, '
-            'displayName, addressAs and paused. All other settings are owner-only.'
+            'displayName, addressAs, paused, and the brief, check-in and VIP/ignore/topic preferences '
+            '(use list_changes to add or remove single entries). All other settings are owner-only.'
         ),
     )
     return hooks

@@ -41,7 +41,11 @@ def test_controls_schema_constrains_model_mutable_settings():
     schema = ctx.tools['butler_controls']['schema']['properties']['settings']
     assert schema['additionalProperties'] is False
     assert set(schema['properties']) == set(_MODEL_MUTABLE_KEYS)
-    assert set(_MODEL_MUTABLE_KEYS) == {'tone', 'persistence', 'displayName', 'addressAs', 'paused'}
+    assert set(_MODEL_MUTABLE_KEYS) == {
+        'tone', 'persistence', 'displayName', 'addressAs', 'paused',
+        'vipSenders', 'ignoreSenders', 'topics', 'briefEnabled', 'briefTime', 'sweepEnabled',
+        'sweepIntervalMinutes', 'sweepWindowStart', 'sweepWindowEnd', 'followupAfterDays',
+    }
     assert {'activityEnabled', 'notificationsEnabled', 'maxUnanswered', 'minWakeGapMinutes'}.isdisjoint(schema['properties'])
     assert schema['properties']['paused']['type'] == 'boolean'
     assert schema['properties']['tone']['enum'] == ['Gentle', 'Supportive', 'Balanced', 'Direct', 'Strict']

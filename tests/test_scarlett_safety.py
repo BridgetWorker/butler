@@ -258,8 +258,12 @@ def test_admitted_dm_route_only_recorded_for_owner(tmp_path, monkeypatch):
 
 # ---- settings gate ---------------------------------------------------------------------------
 
-def test_model_mutable_keys_are_only_style_and_pause():
-    assert _MODEL_MUTABLE_KEYS == {'tone', 'persistence', 'displayName', 'addressAs', 'paused'}
+def test_model_mutable_keys_are_style_pause_and_duet_preferences():
+    assert _MODEL_MUTABLE_KEYS == {
+        'tone', 'persistence', 'displayName', 'addressAs', 'paused',
+        'vipSenders', 'ignoreSenders', 'topics', 'briefEnabled', 'briefTime', 'sweepEnabled',
+        'sweepIntervalMinutes', 'sweepWindowStart', 'sweepWindowEnd', 'followupAfterDays',
+    }
     assert _PRIVACY_GATED_KEYS | _MODEL_MUTABLE_KEYS == set(defaults())
     for key in ('applySystemControls', 'timezone', 'dailyLimit', 'quietEnabled', 'quietStart', 'quietEnd',
                 'quietHoursBreakthrough', 'wakeDelivery', 'smsEnabled', 'smsAfterMinutes', 'maxSmsPerDay',

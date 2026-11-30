@@ -621,6 +621,8 @@ def apply_preset(payload: dict):
         updated['activityEnabled'] = current['activityEnabled']
         updated['notificationsEnabled'] = current['notificationsEnabled']
         updated['timezone'] = current['timezone']
+        for key in _settings.DUET_KEYS:  # preferences (VIPs, ignore lists, schedules) are not "style" defaults
+            updated[key] = current[key]
     else:
         raise HTTPException(status_code=422, detail='preset must be quiet_human or defaults')
     saved = _settings.save(directory, updated)

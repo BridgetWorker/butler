@@ -33,6 +33,31 @@ _ESCALATION_INT_RANGES = {
     'maxCallsPerDay': (0, 10),
 }
 
+# Duet (brief, check-in sweeps, preferences). List keys hold senders (email or domain) or free-text topics.
+DUET_SENDER_KEYS = ('vipSenders', 'ignoreSenders')
+DUET_LIST_KEYS = DUET_SENDER_KEYS + ('topics',)
+DUET_LIST_MAX_ENTRIES = 100
+DUET_LIST_MAX_CHARS = 200
+# key -> (low, high) for the Duet integer settings.
+DUET_INT_RANGES = {
+    'sweepIntervalMinutes': (60, 480),
+    'sweepDailyLimit': (0, 24),
+    'followupAfterDays': (1, 14),
+    'followupMaxAgeDays': (2, 60),
+}
+DUET_TIME_KEYS = ('briefTime', 'briefCatchupUntil', 'sweepWindowStart', 'sweepWindowEnd')
+DUET_BOOL_KEYS = ('briefEnabled', 'sweepEnabled')
+# Owner-only Duet keys: never in the model allowlist (see awareness._MODEL_MUTABLE_KEYS).
+DUET_OWNER_ONLY = frozenset({'calendars', 'weatherEntity', 'briefCatchupUntil', 'sweepDailyLimit',
+                             'followupMaxAgeDays'})
+# Every Duet preference key (the dashboard "defaults" preset keeps these).
+DUET_KEYS = frozenset(DUET_LIST_KEYS) | DUET_OWNER_ONLY | frozenset(DUET_BOOL_KEYS) | frozenset(DUET_TIME_KEYS) | frozenset(DUET_INT_RANGES)
+
+_HHMM_RE = re.compile(r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')
+_EMAIL_RE = re.compile(r'^[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+$')
+_DOMAIN_RE = re.compile(r'^[a-z0-9\-]+(?:\.[a-z0-9\-]+)+$')
+_CALENDAR_RE = re.compile(r'^calendar\.[a-z0-9_]+$')
+_WEATHER_RE = re.compile(r'^weather\.[a-z0-9_]+$')
 _E164_RE = re.compile(r'^\+[1-9]\d{6,14}$')
 _AGENT_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
@@ -83,6 +108,21 @@ def defaults():
         callAfterMinutes=15,
         callKinds=['non_negotiable'],
         maxCallsPerDay=3,
+        vipSenders=[],
+        ignoreSenders=[],
+        topics=[],
+        calendars=[],
+        weatherEntity='',
+        briefEnabled=False,
+        briefTime='06:30',
+        briefCatchupUntil='11:00',
+        sweepEnabled=False,
+        sweepIntervalMinutes=120,
+        sweepWindowStart='07:00',
+        sweepWindowEnd='23:00',
+        sweepDailyLimit=6,
+        followupAfterDays=3,
+        followupMaxAgeDays=14,
     )
 
 
@@ -105,6 +145,37 @@ def quiet_human_preset(current=None):
         naturalStatusStyle=True,
     )
     return base
+
+
+def normalize_list_entry(key, value):
+    """Normalize one Duet list entry (raises ValueError). Senders become lowercase email or bare domain."""
+    if not isinstance(value, str):
+        raise ValueError(f'{key} entries must be strings')
+    text = value.strip()
+    if not text or len(text) > DUET_LIST_MAX_CHARS or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError(f'Invalid {key} entry')
+    if key in DUET_SENDER_KEYS:
+        text = text.lower()
+        for prefix in ('*.', '@'):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        if not (_EMAIL_RE.fullmatch(text) or _DOMAIN_RE.fullmatch(text)):
+            raise ValueError(f'{key} entries must be an email address or a domain')
+    return text
+
+
+def normalize_list(key, values):
+    """Validate and normalize a Duet list: de-duplicated (order kept), at most 100 entries."""
+    if not isinstance(values, list):
+        raise ValueError(f'{key} must be a list of strings')
+    out = []
+    for value in values:
+        entry = normalize_list_entry(key, value)
+        if entry not in out:
+            out.append(entry)
+    if len(out) > DUET_LIST_MAX_ENTRIES:
+        raise ValueError(f'{key} may hold at most {DUET_LIST_MAX_ENTRIES} entries')
+    return out
 
 
 def validate(data):
@@ -179,6 +250,31 @@ def validate(data):
             or any(ord(ch) < 32 for ch in data['callerName'])):
         raise ValueError('Invalid callerName')
     cleaned = dict(data)
+    for key in DUET_LIST_KEYS:
+        cleaned[key] = normalize_list(key, data[key])
+    calendars = data['calendars']
+    if (not isinstance(calendars, list) or len(calendars) > 30 or len(set(calendars)) != len(calendars)
+            or any(not isinstance(c, str) or not _CALENDAR_RE.fullmatch(c) for c in calendars)):
+        raise ValueError('calendars must be a list of up to 30 unique calendar entity ids')
+    cleaned['calendars'] = list(calendars)
+    weather = data['weatherEntity']
+    if not isinstance(weather, str) or (weather and not _WEATHER_RE.fullmatch(weather)):
+        raise ValueError('weatherEntity must be empty or a weather entity id')
+    for key in DUET_BOOL_KEYS:
+        if type(data[key]) is not bool:
+            raise ValueError(f'{key} must be boolean')
+    for key in DUET_TIME_KEYS:
+        if not isinstance(data[key], str) or not _HHMM_RE.fullmatch(data[key]):
+            raise ValueError(f'{key} must be HH:MM')
+    if data['briefCatchupUntil'] <= data['briefTime']:
+        raise ValueError('briefCatchupUntil must be later than briefTime')
+    if data['sweepWindowStart'] >= data['sweepWindowEnd']:
+        raise ValueError('sweepWindowStart must be before sweepWindowEnd')
+    for key, (lo, hi) in DUET_INT_RANGES.items():
+        if type(data[key]) is not int or not lo <= data[key] <= hi:
+            raise ValueError(f'{key} must be an integer {lo}-{hi}')
+    if data['followupMaxAgeDays'] <= data['followupAfterDays']:
+        raise ValueError('followupMaxAgeDays must exceed followupAfterDays')
     cleaned['displayName'] = display_name.strip()
     cleaned['addressAs'] = address_as.strip()
     cleaned['callKinds'] = list(kinds)
